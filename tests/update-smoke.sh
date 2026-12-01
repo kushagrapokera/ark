@@ -75,7 +75,15 @@ cargo build --release --locked --bin ark > "$TMP/build-ark.out" 2>&1
 cargo build --release --locked --bin ark-updater --features updater > "$TMP/build-updater.out" 2>&1
 
 OLD_DIST="$TMP/old-dist"
-ARK_VERSION=0.1.0-beta \
+# The installed app is whatever this workspace builds (its real version), and
+# the fake newer release is one patch above it. Hard-coded versions rotted the
+# moment the workspace version changed.
+OLD_VERSION=$(cargo pkgid | sed 's/.*#//')
+NEW_VERSION=$(printf '%s' "$OLD_VERSION" | python3 -c 'import re, sys
+v = sys.stdin.read().strip()
+m = re.match(r"^(.*?)(\d+)$", v)
+print(m.group(1) + str(int(m.group(2)) + 1) if m else v + ".1")')
+ARK_VERSION="$OLD_VERSION" \
 ARK_ARCH=x86_64 \
 ARK_BINARY="$ROOT/target/release/ark" \
 ARK_UPDATER="$ROOT/target/release/ark-updater" \
@@ -84,18 +92,18 @@ ARK_SKIP_BUILD=1 \
 ARK_OUTPUT_DIR="$OLD_DIST" \
     sh packaging/build-release.sh > "$TMP/build-old.out" 2>&1
 
-make_binary "$TMP/ark-0.1.1" 0.1.1
+make_binary "$TMP/ark-$NEW_VERSION" "$NEW_VERSION"
 DIST="$TMP/dist"
-ARK_VERSION=0.1.1 \
+ARK_VERSION="$NEW_VERSION" \
 ARK_ARCH=x86_64 \
 ARK_REPO=example/ark \
-ARK_BINARY="$TMP/ark-0.1.1" \
+ARK_BINARY="$TMP/ark-$NEW_VERSION" \
 ARK_UPDATER="$ROOT/target/release/ark-updater" \
 ARK_ICON="$ROOT/assets/icons/ark.png" \
 ARK_SKIP_BUILD=1 \
 ARK_OUTPUT_DIR="$DIST" \
     sh packaging/build-release.sh > "$TMP/build-new.out" 2>&1
-ARCHIVE="$DIST/ark-0.1.1-linux-x86_64.tar.gz"
+ARCHIVE="$DIST/ark-$NEW_VERSION-linux-x86_64.tar.gz"
 ARCHIVE_SIZE=$(wc -c < "$ARCHIVE" | tr -d ' ')
 CHECKSUM=$(sha256sum "$ARCHIVE" | awk '{print $1}')
 openssl pkeyutl -sign -inkey "$TMP/private.pem" -rawin -in "$ARCHIVE" -out "$ARCHIVE.sig"
@@ -110,18 +118,18 @@ PY
 )
 cat > "$DIST/latest.json" <<EOF
 {
-  "version": "0.1.1",
+  "version": "$NEW_VERSION",
   "channel": "stable",
   "published_at": "2026-11-27T00:00:00Z",
-  "minimum_version": "0.1.0-beta",
+  "minimum_version": "$OLD_VERSION",
   "critical": false,
-  "notes_url": "https://example.com/releases/0.1.1",
+  "notes_url": "https://example.com/releases/$NEW_VERSION",
   "assets": {
     "x86_64-unknown-linux-gnu": {
-      "url": "http://127.0.0.1:$PORT/ark-0.1.1-linux-x86_64.tar.gz",
+      "url": "http://127.0.0.1:$PORT/ark-$NEW_VERSION-linux-x86_64.tar.gz",
       "size": $ARCHIVE_SIZE,
       "sha256": "$CHECKSUM",
-      "signature": "http://127.0.0.1:$PORT/ark-0.1.1-linux-x86_64.tar.gz.sig"
+      "signature": "http://127.0.0.1:$PORT/ark-$NEW_VERSION-linux-x86_64.tar.gz.sig"
     }
   }
 }
@@ -134,7 +142,7 @@ DATA="$HOME_DIR/data"
 BIN="$HOME_DIR/bin"
 STATE="$HOME_DIR/state"
 mkdir -p "$HOME_DIR" "$TMP/old-extract"
-tar -xzf "$OLD_DIST/ark-0.1.0-beta-linux-x86_64.tar.gz" -C "$TMP/old-extract"
+tar -xzf "$OLD_DIST/ark-$OLD_VERSION-linux-x86_64.tar.gz" -C "$TMP/old-extract"
 env \
     HOME="$HOME_DIR" \
     XDG_DATA_HOME="$DATA" \
@@ -142,7 +150,7 @@ env \
     XDG_STATE_HOME="$STATE" \
     XDG_CACHE_HOME="$HOME_DIR/cache" \
     XDG_CONFIG_HOME="$HOME_DIR/config" \
-    sh "$TMP/old-extract/ark-0.1.0-beta-linux-x86_64/install-release.sh" > "$TMP/install.out" 2>&1
+    sh "$TMP/old-extract/ark-$OLD_VERSION-linux-x86_64/install-release.sh" > "$TMP/install.out" 2>&1
 python3 - "$STATE/ark/install.json" "http://127.0.0.1:$PORT/latest.json" <<'PY'
 import json
 import pathlib
@@ -220,12 +228,12 @@ ui_update() {
     # 1024x768 default window: update panel primary action center.
     xdotool mousemove --window "$WINDOW" 929 211 click 1
     wait_for_log "$TMP/app.log" 'update helper event: Staged'
-    assert_current 0.1.0-beta
+    assert_current "$OLD_VERSION"
 
     xdotool mousemove --window "$WINDOW" 929 211 click 1
     wait_for_log "$TMP/app.log" 'update helper event: Installed'
-    assert_current 0.1.1
-    assert_eq "$("$BIN/ark" --version)" "ark 0.1.1"
+    assert_current "$NEW_VERSION"
+    assert_eq "$("$BIN/ark" --version)" "ark $NEW_VERSION"
 
     xdotool mousemove --window "$WINDOW" 929 211 click 1
     timeout 10 tail --pid="$APP_PID" -f /dev/null
@@ -241,31 +249,31 @@ if [ -n "${DISPLAY:-}" ] && command -v xdotool > /dev/null 2>&1; then
     ui_update
 else
     run_updater check > "$TMP/check.out" 2>&1
-    grep -F 'event: update-available' "$TMP/check.out" > /dev/null || fail "check did not find 0.1.1"
+    grep -F 'event: update-available' "$TMP/check.out" > /dev/null || fail "check did not find $NEW_VERSION"
     run_updater stage > "$TMP/stage.out" 2>&1
-    assert_current 0.1.0-beta
-    run_updater apply --version 0.1.1 > "$TMP/apply.out" 2>&1
-    assert_current 0.1.1
-    assert_eq "$("$BIN/ark" --version)" "ark 0.1.1"
+    assert_current "$OLD_VERSION"
+    run_updater apply --version "$NEW_VERSION" > "$TMP/apply.out" 2>&1
+    assert_current "$NEW_VERSION"
+    assert_eq "$("$BIN/ark" --version)" "ark $NEW_VERSION"
 fi
 assert_eq "$(cat "$HOME_DIR/project.yaml")" "project: unchanged"
 run_updater rollback > "$TMP/rollback.out" 2>&1
-assert_current 0.1.0-beta
-assert_eq "$("$BIN/ark" --version)" "ark 0.1.0-beta"
+assert_current "$OLD_VERSION"
+assert_eq "$("$BIN/ark" --version)" "ark $OLD_VERSION"
 
 printf 'corrupt' > "$DIST/latest.json.sig"
 if run_updater check > "$TMP/corrupt.out" 2>&1; then
     fail "corrupt manifest signature was accepted"
 fi
 grep -F 'code: signature-invalid' "$TMP/corrupt.out" > /dev/null || fail "corrupt manifest signature error missing"
-assert_current 0.1.0-beta
+assert_current "$OLD_VERSION"
 cp "$TMP/latest.json.sig.good" "$DIST/latest.json.sig"
 
 stop_server
 if run_updater check > "$TMP/offline.out" 2>&1; then
     fail "offline check succeeded"
 fi
-assert_current 0.1.0-beta
+assert_current "$OLD_VERSION"
 
 cat > "$TMP/slow-server.py" <<'PY'
 import http.server
@@ -311,7 +319,7 @@ done
 kill "$DOWNLOAD_PID" 2> /dev/null || true
 wait "$DOWNLOAD_PID" 2> /dev/null || true
 DOWNLOAD_PID=
-assert_current 0.1.0-beta
-assert_eq "$("$BIN/ark" --version)" "ark 0.1.0-beta"
+assert_current "$OLD_VERSION"
+assert_eq "$("$BIN/ark" --version)" "ark $OLD_VERSION"
 
 echo "installed update smoke passed"
