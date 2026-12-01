@@ -2,6 +2,12 @@
 
 All notable changes to ark are documented here.
 
+## 0.1.2 — 2026-12-01
+
+- Fix the app icon: it now ships as `ark-editor` and the launcher uses the
+  absolute installed PNG, so KDE's Ark archiver icon can no longer shadow it.
+  The icon is regenerated from `logo.png`.
+
 ## 0.1.1 — 2026-12-01
 
 - `Ctrl+Shift+N` and File → New Ark Window open a separate welcome window with

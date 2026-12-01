@@ -1,6 +1,6 @@
 [package]
 name = "ark"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "ark — ultra-lightweight agent-first code editor"
 license = "MIT"
