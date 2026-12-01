@@ -46,21 +46,17 @@ curl --proto '=https' --tlsv1.2 -LsSf \
 
 ### Developer install
 
-```bash
-cargo install --path . --locked
-ark .
-```
-
-Or run directly:
+Build and run from the source tree:
 
 ```bash
 cargo run --release -- .
 ```
 
-The existing source installer is also available:
+Install a development build next to the release app:
 
 ```bash
-./install.sh --user
+./install.sh --user   # installs the `ark-test` command
+ark-test .
 ```
 
 To reinstall an existing `target/release/ark` without rebuilding:
@@ -69,15 +65,18 @@ To reinstall an existing `target/release/ark` without rebuilding:
 ARK_SKIP_BUILD=1 ./install.sh --user
 ```
 
-> KDE's archiver may be installed as `/usr/bin/ark`. A user-local install in
-> `~/.local/bin` or `~/.cargo/bin` shadows it when that directory appears first
-> on `PATH`.
+`ARK_CMD` overrides the installed command name. The release installer keeps
+`ark`, so a source install never replaces the app you installed.
+
+> KDE's archiver may be installed as `/usr/bin/ark`. Only `ARK_CMD=ark` source
+> installs shadow it; the default `ark-test` keeps the two separate.
 
 ## Usage
 
 ```bash
-ark .
+ark .                 # the installed release app
 ark /path/to/project
+ark-test .            # a source development build
 ark --version
 ark --help
 ```

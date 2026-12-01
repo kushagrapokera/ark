@@ -69,21 +69,40 @@ if ! run_installer \
 fi
 
 [ ! -e "$TMP/cargo-ran" ] || fail "installer invoked cargo despite ARK_SKIP_BUILD=1"
-[ -x "$TEST_BIN/ark" ] || fail "fixture binary was not installed"
-assert_eq "$("$TEST_BIN/ark" --version)" "ark 0.1.0-beta-icons"
+[ -x "$TEST_BIN/ark-test" ] || fail "fixture binary was not installed as ark-test"
+[ ! -e "$TEST_BIN/ark" ] || fail "source install must not replace the release 'ark' command"
+assert_eq "$("$TEST_BIN/ark-test" --version)" "ark 0.1.0-beta-icons"
 
-DESKTOP="$TEST_DATA/applications/ark.desktop"
-ICON="$TEST_DATA/icons/hicolor/256x256/apps/ark.png"
+DESKTOP="$TEST_DATA/applications/ark-test.desktop"
+ICON="$TEST_DATA/icons/hicolor/256x256/apps/ark-test.png"
 assert_file "$DESKTOP"
 assert_file "$ICON"
 if command -v desktop-file-validate >/dev/null 2>&1; then
     desktop-file-validate "$DESKTOP" > /dev/null
 fi
 cmp -s "$ROOT/assets/icons/ark.png" "$ICON" || fail "installed desktop icon differs from the bundled icon"
-grep -Fx "Icon=ark" "$DESKTOP" > /dev/null || fail "desktop entry has no Icon=ark"
+grep -Fx "Icon=ark-test" "$DESKTOP" > /dev/null || fail "desktop entry has no Icon=ark-test"
 grep -Fx "StartupWMClass=ark" "$DESKTOP" > /dev/null || fail "desktop entry has no StartupWMClass"
-grep -F "Exec=\"$TEST_BIN/ark\" %f" "$DESKTOP" > /dev/null || fail "desktop Exec does not quote the installed path"
+grep -F "Exec=\"$TEST_BIN/ark-test\" %f" "$DESKTOP" > /dev/null || fail "desktop Exec does not quote the installed path"
 grep -F "Installed version: ark 0.1.0-beta-icons" "$TMP/install.out" > /dev/null || fail "installer did not verify the installed version"
+
+# ARK_CMD overrides the installed command name.
+TEST_HOME="$TMP/custom-home"
+TEST_DATA="$TEST_HOME/.local/share"
+TEST_BIN="$TEST_HOME/local bin"
+mkdir -p "$TEST_HOME"
+if ! run_installer \
+    ARK_SKIP_BUILD=1 \
+    ARK_CMD=ark-dev \
+    ARK_BINARY="$TMP/ark-under-test" \
+    ARK_TEST_CARGO_FAIL=1 \
+    ARK_TEST_CARGO_LOG="$TMP/cargo-ran" \
+    "$ROOT/install.sh" --user > "$TMP/custom.out" 2>&1; then
+    cat "$TMP/custom.out" >&2
+    fail "source installer failed with ARK_CMD"
+fi
+[ -x "$TEST_BIN/ark-dev" ] || fail "ARK_CMD was ignored"
+assert_eq "$("$TEST_BIN/ark-dev" --version)" "ark 0.1.0-beta-icons"
 
 # The default path still builds, but does so reproducibly with Cargo's lockfile.
 TEST_HOME="$TMP/build-home"
