@@ -135,7 +135,7 @@ ${XDG_BIN_HOME:-$HOME/.local/bin}/ark
     -> ${XDG_DATA_HOME}/ark/current/ark
 
 ${XDG_DATA_HOME}/applications/ark.desktop
-${XDG_DATA_HOME}/icons/hicolor/256x256/apps/ark.png
+${XDG_DATA_HOME}/icons/hicolor/256x256/apps/ark-editor.png
 
 ${XDG_CONFIG_HOME:-$HOME/.config}/ark/updater.toml
 ${XDG_STATE_HOME:-$HOME/.local/state}/ark/install.json
@@ -663,7 +663,9 @@ main ark binary does not link updater networking or archive code.
 - Optionally set the `ARK_MINIMUM_VERSION` repository variable. It defaults to
   `0.1.0-beta`.
 - The real 256×256 PNG is installed at `assets/icons/ark.png`; the workflow
-  rejects a missing or incorrectly sized icon.
+  rejects a missing or incorrectly sized icon. The tarball ships it as
+  `icons/ark-editor.png`, and the installer writes an absolute `Icon=` path
+  (the name `ark` collides with KDE Ark in the system icon theme).
 - Push a `v<VERSION>` tag matching `Cargo.toml` only when draft publication is
   authorized.
 
@@ -842,6 +844,9 @@ The curl bootstrap still trusts the installer host/TLS. Publish immutable versio
   click-through was not possible in this session, so selection, cancel and
   error paths are covered by unit tests.
 - Not yet published; changes are in the working tree, not committed or tagged.
+- App icon fix: the launcher icon now uses a unique `ark-editor` asset generated
+  from `logo.png` and an absolute path in `ark.desktop`, so KDE's Ark icon can
+  no longer shadow it.
 - Title-bar polish: the File button now sits at the left edge next to the ark
   logo, and the old circular update icon is replaced by a blue "Update" pill
   that only appears while an update exists (available, downloading, staged or

@@ -81,7 +81,7 @@ if command -v desktop-file-validate >/dev/null 2>&1; then
     desktop-file-validate "$DESKTOP" > /dev/null
 fi
 cmp -s "$ROOT/assets/icons/ark.png" "$ICON" || fail "installed desktop icon differs from the bundled icon"
-grep -Fx "Icon=ark-test" "$DESKTOP" > /dev/null || fail "desktop entry has no Icon=ark-test"
+grep -Fx "Icon=$ICON" "$DESKTOP" > /dev/null || fail "desktop Icon is not the absolute installed icon"
 grep -Fx "StartupWMClass=ark" "$DESKTOP" > /dev/null || fail "desktop entry has no StartupWMClass"
 grep -F "Exec=\"$TEST_BIN/ark-test\" %f" "$DESKTOP" > /dev/null || fail "desktop Exec does not quote the installed path"
 grep -F "Installed version: ark 0.1.0-beta-icons" "$TMP/install.out" > /dev/null || fail "installer did not verify the installed version"

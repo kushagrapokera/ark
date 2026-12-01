@@ -49,7 +49,7 @@ EOF
     cp "$ROOT/README.md" "$FIXTURE/README.md"
     cp "$ROOT/LICENSE" "$FIXTURE/LICENSE"
     cp "$ROOT/CHANGELOG.md" "$FIXTURE/CHANGELOG.md"
-    printf 'fixture icon\n' > "$FIXTURE/icons/ark.png"
+    printf 'fixture icon\n' > "$FIXTURE/icons/ark-editor.png"
 }
 
 run_installer() {
@@ -84,7 +84,8 @@ assert_link "$TEST_BIN/ark"
 assert_eq "$("$TEST_BIN/ark" --version)" "ark 0.1.0-beta"
 assert_file "$TEST_DATA/applications/ark.desktop"
 grep -F "Exec=$TEST_BIN/ark %f" "$TEST_DATA/applications/ark.desktop" > /dev/null || fail "desktop Exec is not absolute"
-assert_file "$TEST_DATA/icons/hicolor/256x256/apps/ark.png"
+grep -F "Icon=$TEST_DATA/icons/hicolor/256x256/apps/ark-editor.png" "$TEST_DATA/applications/ark.desktop" > /dev/null || fail "desktop Icon is not the absolute installed icon"
+assert_file "$TEST_DATA/icons/hicolor/256x256/apps/ark-editor.png"
 assert_file "$TEST_STATE/ark/install.json"
 grep -F '"version": "0.1.0-beta"' "$TEST_STATE/ark/install.json" > /dev/null || fail "install metadata version missing"
 grep -F '"arch": "x86_64"' "$TEST_STATE/ark/install.json" > /dev/null || fail "install metadata arch missing"
@@ -141,7 +142,7 @@ if env \
     ARK_ARCH=x86_64 \
     ARK_BINARY="$FIXTURE/ark" \
     ARK_UPDATER="$TMP/missing-ark-updater" \
-    ARK_ICON="$FIXTURE/icons/ark.png" \
+    ARK_ICON="$FIXTURE/icons/ark-editor.png" \
     ARK_SKIP_BUILD=1 \
     ARK_OUTPUT_DIR="$TMP/missing-updater-dist" \
     sh "$ROOT/packaging/build-release.sh" > "$TMP/missing-updater-build.out" 2>&1; then
@@ -154,7 +155,7 @@ env \
     ARK_ARCH=x86_64 \
     ARK_BINARY="$FIXTURE/ark" \
     ARK_UPDATER="$FIXTURE/ark-updater" \
-    ARK_ICON="$FIXTURE/icons/ark.png" \
+    ARK_ICON="$FIXTURE/icons/ark-editor.png" \
     ARK_SKIP_BUILD=1 \
     ARK_OUTPUT_DIR="$DIST" \
     sh "$ROOT/packaging/build-release.sh" > "$TMP/build.out" 2>&1
@@ -187,7 +188,7 @@ env \
 [ ! -e "$TEST_BIN/ark" ] || fail "ark binary link survived uninstall"
 [ ! -e "$TEST_DATA/ark" ] || fail "ark data directory survived uninstall"
 [ ! -e "$TEST_DATA/applications/ark.desktop" ] || fail "desktop entry survived uninstall"
-[ ! -e "$TEST_DATA/icons/hicolor/256x256/apps/ark.png" ] || fail "icon survived uninstall"
+[ ! -e "$TEST_DATA/icons/hicolor/256x256/apps/ark-editor.png" ] || fail "icon survived uninstall"
 assert_file "$TEST_STATE/ark/install.json"
 assert_file "$TEST_CONFIG/ark/settings"
 assert_file "$TEST_CACHE/ark/download"

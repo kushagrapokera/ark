@@ -18,7 +18,8 @@ CACHE_HOME=${XDG_CACHE_HOME:-$HOME/.cache}
 APP_DATA="$DATA_HOME/ark"
 BIN_LINK="$BIN_HOME/ark"
 DESKTOP_FILE="$DATA_HOME/applications/ark.desktop"
-ICON_FILE="$DATA_HOME/icons/hicolor/256x256/apps/ark.png"
+ICON_FILE="$DATA_HOME/icons/hicolor/256x256/apps/ark-editor.png"
+LEGACY_ICON_FILE="$DATA_HOME/icons/hicolor/256x256/apps/ark.png"
 
 if [ -L "$BIN_LINK" ]; then
     TARGET=$(readlink "$BIN_LINK" || true)
@@ -34,6 +35,7 @@ if [ -f "$DESKTOP_FILE" ] && grep -q '^Name=ark$' "$DESKTOP_FILE"; then
     rm -f "$DESKTOP_FILE"
 fi
 rm -f "$ICON_FILE"
+rm -f "$LEGACY_ICON_FILE"
 rm -rf "$APP_DATA"
 
 if [ "$PURGE" -eq 1 ]; then

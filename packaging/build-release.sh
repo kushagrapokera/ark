@@ -77,7 +77,7 @@ chmod 755 "$RELEASE_DIR/ark" "$RELEASE_DIR/ark-updater"
 cp "$ROOT/packaging/ark.desktop" "$RELEASE_DIR/ark.desktop"
 cp "$ROOT/packaging/install-release.sh" "$RELEASE_DIR/install-release.sh"
 cp "$ROOT/packaging/uninstall.sh" "$RELEASE_DIR/uninstall.sh"
-cp "$ICON" "$RELEASE_DIR/icons/ark.png"
+cp "$ICON" "$RELEASE_DIR/icons/ark-editor.png"
 for doc in README.md LICENSE CHANGELOG.md; do
     cp "$ROOT/$doc" "$RELEASE_DIR/$doc"
 done

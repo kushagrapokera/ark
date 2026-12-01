@@ -59,7 +59,7 @@ RELEASE_DIR=$1
 [ -x "$RELEASE_DIR/ark" ] || die "release ark executable missing"
 [ -x "$RELEASE_DIR/ark-updater" ] || die "release ark-updater executable missing"
 [ -f "$RELEASE_DIR/ark.desktop" ] || die "release desktop entry missing"
-[ -f "$RELEASE_DIR/icons/ark.png" ] || die "release icon missing"
+[ -f "$RELEASE_DIR/icons/ark-editor.png" ] || die "release icon missing"
 [ -f "$RELEASE_DIR/install-release.sh" ] || die "release installer missing"
 [ -f "$RELEASE_DIR/uninstall.sh" ] || die "release uninstaller missing"
 

@@ -78,7 +78,7 @@ VERSION_DIR="$VERSIONS_DIR/$VERSION"
 CURRENT_LINK="$APP_DATA/current"
 BIN_LINK="$BIN_HOME/ark"
 DESKTOP_FILE="$DATA_HOME/applications/ark.desktop"
-ICON_FILE="$DATA_HOME/icons/hicolor/256x256/apps/ark.png"
+ICON_FILE="$DATA_HOME/icons/hicolor/256x256/apps/ark-editor.png"
 STATE_FILE="$STATE_HOME/ark/install.json"
 MANIFEST_URL=${ARK_MANIFEST_URL:-https://github.com/kushagrapokera/ark/releases/latest/download/latest.json}
 CHANNEL=${ARK_CHANNEL:-stable}
@@ -143,6 +143,10 @@ if [ -f ./ark.desktop ]; then
     while IFS= read -r line || [ -n "$line" ]; do
         case "$line" in
             Exec=*) printf 'Exec=%s %%f\n' "$BIN_LINK" ;;
+            # Absolute icon path: the themed name "ark" collides with KDE's
+            # Ark archiver, and even a unique name can miss the user icon
+            # theme cache. The installed PNG always exists.
+            Icon=*) printf 'Icon=%s\n' "$ICON_FILE" ;;
             *) printf '%s\n' "$line" ;;
         esac
     done < ./ark.desktop > "$DESKTOP_TMP"
@@ -152,13 +156,13 @@ else
     warn "ark.desktop is missing; desktop integration was not installed"
 fi
 
-if [ -f ./icons/ark.png ]; then
+if [ -f ./icons/ark-editor.png ]; then
     ICON_TMP="$ICON_FILE.tmp.$$"
-    cp ./icons/ark.png "$ICON_TMP"
+    cp ./icons/ark-editor.png "$ICON_TMP"
     mv -f "$ICON_TMP" "$ICON_FILE"
     ICON_TMP=
 else
-    warn "icons/ark.png is missing; the default icon will be used"
+    warn "icons/ark-editor.png is missing; the default icon will be used"
 fi
 
 INSTALLED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
