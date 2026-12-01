@@ -4183,25 +4183,33 @@ fn main() -> anyhow::Result<()> {
         info!("smoke mode enabled — will exit after first present");
     }
 
+    // Welcome mode needs no project. The workbench validates its path BEFORE
+    // creating the event loop, so a bad path fails with a clear error even on
+    // a headless machine (and never after a windowing setup attempt).
+    let root: Option<PathBuf> = if cli.welcome {
+        None
+    } else {
+        let requested = cli.path.clone().unwrap_or_else(|| PathBuf::from("."));
+        let root = requested
+            .canonicalize()
+            .with_context(|| format!("cannot open project path {}", requested.display()))?;
+        if !root.is_dir() {
+            bail!("{} is not a directory", root.display());
+        }
+        Some(root)
+    };
+
     let event_loop = EventLoop::<Wake>::with_user_event()
         .build()
         .context("event loop creation")?;
     let proxy: EventLoopProxy<Wake> = event_loop.create_proxy();
 
-    if cli.welcome {
+    let Some(root) = root else {
         info!("ark {} starting (welcome window)", env!("CARGO_PKG_VERSION"));
         let mut app = App::new_welcome(smoke, Some(proxy));
         event_loop.run_app(&mut app).context("event loop error")?;
         return Ok(());
-    }
-
-    let root: &Path = cli.path.as_deref().unwrap_or(Path::new("."));
-    let root = root
-        .canonicalize()
-        .with_context(|| format!("cannot open project path {}", root.display()))?;
-    if !root.is_dir() {
-        bail!("{} is not a directory", root.display());
-    }
+    };
 
     info!("ark {} starting (root: {})", env!("CARGO_PKG_VERSION"), root.display());
 
