@@ -16,6 +16,8 @@ rasterization. It does not embed a browser, webview, GPU renderer, or LSP.
 - Live filesystem refresh
 - Git status badges and per-file diff marks
 - Commit and push panel
+- Title-bar File menu (new file, new folder, new window, open file, open folder)
+- Welcome window with four Start actions
 - Whitelisted `.env`, YAML, and TOML config editors
 - Bundled fonts only
 - Bounded caches and terminal scrollback
@@ -89,6 +91,21 @@ ark --help
 
 Zoom ranges from **75% to 150%** in 10% steps and resets when ark restarts.
 
+### File menu and new windows
+
+- **File** in the title bar opens New File, New Folder, New Ark Window, Open
+  File and Open Folder.
+- `Ctrl+Shift+N` opens a new ark window with the welcome screen: exactly New
+  File, New Folder, Open File and Open Folder.
+- New File/New Folder on the welcome screen ask for a parent folder first, then
+  the usual inline name prompt appears.
+- Open File/Open Folder use the desktop's native chooser (zenity, yad, or
+  kdialog, whichever is installed) starting at the project root (`$HOME` on the
+  welcome window); a file outside the current root re-roots the window to its
+  folder. With no native tool, or if it fails, ark falls back to its in-app
+  picker (`Esc` cancels).
+- Each window is its own process, so one window never blocks another.
+
 ### Terminal shortcuts
 
 - `Ctrl+T` — open a new terminal tab
@@ -98,6 +115,9 @@ Zoom ranges from **75% to 150%** in 10% steps and resets when ark restarts.
 - `Ctrl+C` — send SIGINT to the terminal application
 
 ## Updates
+
+When an update is available, a blue **Update** button appears on the right of
+the title bar and opens the update panel; with nothing pending it stays hidden.
 
 The initial beta supports downloading the latest release. The planned `0.1.0`
 release adds an in-app **Update** button with verified download, atomic install,

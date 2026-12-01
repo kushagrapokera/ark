@@ -94,6 +94,19 @@ impl FileTree {
         tree
     }
 
+    /// A tree with no root and no disk access (welcome window before a
+    /// folder is chosen): zero rows, no error, no cached listings.
+    pub fn empty() -> Self {
+        FileTree {
+            root: PathBuf::new(),
+            offset: 0.0,
+            last_error: None,
+            expanded: HashSet::new(),
+            children: HashMap::new(),
+            selected: None,
+        }
+    }
+
     /// Toggle a directory: expand (lazy listing, cached) ↔ collapse (FREES
     /// the cached listing). Returns whether anything changed; files never
     /// expand. A failed listing keeps the dir collapsed and surfaces in

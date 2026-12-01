@@ -13,6 +13,22 @@ pub struct UpdatePanelLayout {
     pub secondary: Rect,
 }
 
+/// Width of the blue "Update" pill in the title bar.
+pub const TITLE_W: f64 = 64.0;
+/// The pill is only shown while an update exists (ready, downloading, staged
+/// or installed). Idle/checking/failed states show nothing.
+pub fn is_visible(controller: &UpdateController) -> bool {
+    controller.supported()
+        && matches!(
+            controller.ui.state,
+            UpdateState::Available
+                | UpdateState::Downloading
+                | UpdateState::Verifying
+                | UpdateState::Staged
+                | UpdateState::Installed
+        )
+}
+
 pub fn title_rect(layout: &AppLayout) -> Rect {
     if layout.title_bar.w < 720.0 {
         return Rect {
@@ -23,10 +39,10 @@ pub fn title_rect(layout: &AppLayout) -> Rect {
         };
     }
     Rect {
-        x: layout.title_bar.w - 90.0,
-        y: 8.0,
-        w: 20.0,
-        h: 20.0,
+        x: layout.title_bar.w - 66.0 - 10.0 - TITLE_W,
+        y: 6.0,
+        w: TITLE_W,
+        h: 24.0,
     }
 }
 
@@ -35,6 +51,9 @@ pub fn title_action(
     pointer: Pointer,
     controller: &UpdateController,
 ) -> Option<UpdateAction> {
+    if !is_visible(controller) {
+        return None;
+    }
     if pointer.click && title_rect(layout).contains(pointer.x, pointer.y) {
         controller.title_action()
     } else {

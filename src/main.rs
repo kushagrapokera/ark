@@ -42,7 +42,9 @@ mod git;
 mod highlight;
 mod icons;
 mod memory;
+mod native_dialog;
 mod new_item;
+mod picker;
 mod render;
 mod markdown;
 mod search;
@@ -63,11 +65,13 @@ mod demo;
 use caret::CaretBlink;
 use configed::ConfigEditor;
 use editor_groups::EditorGroups;
-use frame::{AppLayout, Frame, SplitDrag};
+use frame::{AppLayout, FileMenuAction, Frame, SplitDrag};
 use git::{FileDiff as GitFileDiff, GitStatus};
 use highlight::Highlighter;
-use new_item::{NewItemKind, NewItemPrompt};
 use markdown::MarkdownState;
+use native_dialog::{DialogKind, NativeAttempt};
+use new_item::{NewItemKind, NewItemPrompt};
+use picker::{Picker, PickerMode};
 use render::{Canvas, Damage, DamageRect, Theme};
 use state::BufferCache;
 use alacritty_terminal::index::Point;
@@ -120,6 +124,29 @@ enum PaneMode {
 struct Cli {
     /// Project directory to open (defaults to the current directory)
     path: Option<PathBuf>,
+    /// Open the welcome window instead of a project (used by New Ark Window)
+    #[arg(long, conflicts_with = "path")]
+    welcome: bool,
+}
+
+/// Which surface this process owns. A second window is a second process, so
+/// each ark process is exactly one mode for its lifetime.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AppMode {
+    #[default]
+    Workbench,
+    Welcome,
+}
+
+/// Ctrl+Shift+N opens a new welcome window (W1). Matching is on the logical
+/// key, case-insensitively, matching the other app-level shortcuts.
+fn is_new_window_shortcut(
+    key: &winit::keyboard::Key,
+    modifiers: &winit::keyboard::ModifiersState,
+) -> bool {
+    modifiers.control_key()
+        && modifiers.shift_key()
+        && matches!(key, winit::keyboard::Key::Character(s) if s.eq_ignore_ascii_case("n"))
 }
 
 /// Wheel delta → logical px for [`FileTree::scroll_by`]; `None` for unhandled
@@ -261,6 +288,22 @@ enum RenderWave {
 /// owns softbuffer's display/window handles) alive independently of `window`.
 struct App {
     root: PathBuf,
+    /// Welcome window (no project yet) or the workbench.
+    mode: AppMode,
+    /// Title-bar File menu open (drawn last, dismissed by click/Escape/key).
+    file_menu_open: bool,
+    /// Modal file/folder picker, when open.
+    picker: Option<Picker>,
+    /// New file/folder kind waiting for its parent folder from the picker.
+    pending_new_item: Option<NewItemKind>,
+    /// User-facing failure line (spawn/root-switch errors), never silent.
+    notice: Option<String>,
+    /// Test-only: new-window requests observed without launching a window.
+    #[cfg(test)]
+    new_window_requests: usize,
+    /// Test-only: scripted native-dialog result (never opens a GUI in tests).
+    #[cfg(test)]
+    native_attempt_override: Option<NativeAttempt>,
     /// Wake proxy: fs watcher + terminal reader threads send app wake-ups.
     /// `None` only in tests (no event loop).
     proxy: Option<EventLoopProxy<Wake>>,
@@ -401,23 +444,68 @@ impl App {
         watcher: Option<Watcher>,
         proxy: Option<EventLoopProxy<Wake>>,
     ) -> Self {
-        let title = root.file_name().and_then(|n| n.to_str()).unwrap_or("ark").to_owned();
-        let tree = FileTree::new(&root);
-        if let Some(err) = &tree.last_error {
-            // No silent failures: logged here AND shown in the status line.
-            error!("tree: {err}");
-        }
-        let settings = match config::load(&root) {
-            Ok(c) => c,
-            Err(e) => {
-                // Never silently widen/shrink the write whitelist: log the
-                // broken ark.toml and continue with defaults.
-                error!("ark.toml: {e} — using default editable whitelist");
-                config::Config::default()
+        Self::assemble(root, AppMode::Workbench, smoke, watcher, proxy)
+    }
+
+    /// Welcome window: no project, no watcher, no git, no disk listing.
+    /// `root` only seeds the folder pickers (`$HOME`).
+    fn new_welcome(smoke: bool, proxy: Option<EventLoopProxy<Wake>>) -> Self {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        Self::assemble(home, AppMode::Welcome, smoke, None, proxy)
+    }
+
+    fn assemble(
+        root: PathBuf,
+        mode: AppMode,
+        smoke: bool,
+        watcher: Option<Watcher>,
+        proxy: Option<EventLoopProxy<Wake>>,
+    ) -> Self {
+        let welcome = mode == AppMode::Welcome;
+        let title = if welcome {
+            "ark".to_owned()
+        } else {
+            root.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("ark")
+                .to_owned()
+        };
+        let tree = if welcome {
+            FileTree::empty()
+        } else {
+            let tree = FileTree::new(&root);
+            if let Some(err) = &tree.last_error {
+                // No silent failures: logged here AND shown in the status line.
+                error!("tree: {err}");
+            }
+            tree
+        };
+        let settings = if welcome {
+            config::Config::default()
+        } else {
+            match config::load(&root) {
+                Ok(c) => c,
+                Err(e) => {
+                    // Never silently widen/shrink the write whitelist: log the
+                    // broken ark.toml and continue with defaults.
+                    error!("ark.toml: {e} — using default editable whitelist");
+                    config::Config::default()
+                }
             }
         };
         Self {
             root,
+            mode,
+            file_menu_open: false,
+            picker: None,
+            pending_new_item: None,
+            notice: None,
+            #[cfg(test)]
+            new_window_requests: 0,
+            #[cfg(test)]
+            native_attempt_override: None,
             title,
             theme: Theme { ..Theme::DARK_PLUS },
             text: TextSystem::new(),
@@ -526,6 +614,364 @@ impl App {
             selected.to_path_buf()
         } else {
             selected.parent().unwrap_or(&self.root).to_path_buf()
+        }
+    }
+
+    /// Record a user-facing failure (also logged by the caller) and repaint.
+    fn set_notice(&mut self, message: impl Into<String>) {
+        let message: String = message.into();
+        self.notice = Some(message.chars().take(200).collect());
+        self.damage.mark_full();
+        self.request_redraw();
+    }
+
+    /// Title-bar File click: open the menu, or close it when it is already
+    /// open (a click outside the rows also closes it via the menu effects).
+    fn toggle_file_menu(&mut self) {
+        self.file_menu_open = !self.file_menu_open;
+        self.damage.mark_full();
+        self.request_redraw();
+    }
+
+    /// Arm `pointer.down` on press and `pointer.click`/`pending_dbl` on a
+    /// completed press→release. Overlay gating uses this too, so a dismissing
+    /// click still reaches the menu/picker on the next render pass.
+    fn track_pointer_click(&mut self, state: ElementState) {
+        match state {
+            ElementState::Pressed => self.pointer.down = true,
+            ElementState::Released => {
+                let was_down = self.pointer.down;
+                self.pointer.down = false;
+                if was_down && self.pointer_in_window() {
+                    self.pointer.click = true;
+                    let now = Instant::now();
+                    let (x, y) = (self.pointer.x, self.pointer.y);
+                    self.pending_dbl = match self.last_click {
+                        Some((t, lx, ly)) => {
+                            now.duration_since(t).as_millis() < DBL_CLICK_MS
+                                && (lx - x).abs() < DBL_CLICK_SLOP
+                                && (ly - y).abs() < DBL_CLICK_SLOP
+                        }
+                        None => false,
+                    };
+                    self.last_click = Some((now, x, y));
+                }
+            }
+        }
+    }
+
+    fn clear_notice(&mut self) {
+        if self.notice.take().is_some() {
+            self.damage.mark_full();
+        }
+    }
+
+    /// Folder pickers start at the project root (the welcome window's root is
+    /// `$HOME`, per A5).
+    fn picker_start(&self) -> PathBuf {
+        if self.root.is_dir() {
+            self.root.clone()
+        } else {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/"))
+        }
+    }
+
+    fn open_picker(&mut self, mode: PickerMode) {
+        let kind = match mode {
+            PickerMode::OpenFile => DialogKind::OpenFile,
+            PickerMode::OpenFolder | PickerMode::ChooseFolder => DialogKind::OpenFolder,
+        };
+        let start = self.picker_start();
+        let attempt = self.native_attempt(kind, &start, mode.title());
+        if self.apply_native_attempt(mode, attempt) {
+            return;
+        }
+        self.open_in_app_picker(mode);
+    }
+
+    /// Try the OS file/folder chooser (zenity → yad → kdialog). Tests inject a
+    /// fake attempt so no GUI ever opens from the suite.
+    fn native_attempt(&mut self, kind: DialogKind, start: &Path, title: &str) -> NativeAttempt {
+        #[cfg(test)]
+        {
+            let _ = (kind, start, title);
+            self.native_attempt_override
+                .take()
+                .unwrap_or(NativeAttempt::Unavailable)
+        }
+        #[cfg(not(test))]
+        {
+            native_dialog::acquire_auto(kind, start, title)
+        }
+    }
+
+    /// Act on a native dialog attempt. Returns true when it handled the
+    /// request; false means "open the in-app picker instead".
+    fn apply_native_attempt(&mut self, mode: PickerMode, attempt: NativeAttempt) -> bool {
+        match attempt {
+            NativeAttempt::Unavailable => false,
+            NativeAttempt::Cancelled => {
+                info!("native dialog cancelled");
+                self.damage.mark_full();
+                self.request_redraw();
+                true
+            }
+            NativeAttempt::Failed(message) => {
+                // Surface the tool/spawn error, then fall back so the user can
+                // still pick a file.
+                error!("native dialog failed: {message}");
+                let notice = format!("native dialog failed: {message}");
+                self.set_notice(notice);
+                false
+            }
+            NativeAttempt::Selected(path) => {
+                info!("native dialog selected {}", path.display());
+                self.clear_notice();
+                self.damage.mark_full();
+                self.apply_picker_confirm(mode, path);
+                true
+            }
+        }
+    }
+
+    /// The existing in-app picker: fallback when no native tool exists or the
+    /// native call fails.
+    fn open_in_app_picker(&mut self, mode: PickerMode) {
+        let start = self.picker_start();
+        self.picker = Some(Picker::new(mode, &start));
+        self.file_menu_open = false;
+        self.new_item = None;
+        self.damage.mark_full();
+        self.request_redraw();
+    }
+
+    /// Handle a File-menu row (F2–F5). New File/New Folder on the welcome
+    /// screen ask for a parent folder first (D5), then re-root and prompt.
+    fn apply_file_menu_action(&mut self, action: FileMenuAction) {
+        match action {
+            FileMenuAction::NewFile | FileMenuAction::NewFolder => {
+                let kind = if action == FileMenuAction::NewFile {
+                    NewItemKind::File
+                } else {
+                    NewItemKind::Folder
+                };
+                if self.mode == AppMode::Welcome {
+                    self.pending_new_item = Some(kind);
+                    self.open_picker(PickerMode::ChooseFolder);
+                } else {
+                    self.request_new_item(kind);
+                }
+            }
+            FileMenuAction::NewWindow => self.open_new_window(),
+            FileMenuAction::OpenFile => self.open_picker(PickerMode::OpenFile),
+            FileMenuAction::OpenFolder => self.open_picker(PickerMode::OpenFolder),
+        }
+    }
+
+    /// Handle one welcome-screen tile (W3).
+    fn apply_welcome_action(&mut self, action: frame::welcome::WelcomeAction) {
+        use frame::welcome::WelcomeAction;
+        match action {
+            WelcomeAction::NewFile | WelcomeAction::NewFolder => {
+                self.pending_new_item = Some(if action == WelcomeAction::NewFile {
+                    NewItemKind::File
+                } else {
+                    NewItemKind::Folder
+                });
+                self.open_picker(PickerMode::ChooseFolder);
+            }
+            WelcomeAction::OpenFile => self.open_picker(PickerMode::OpenFile),
+            WelcomeAction::OpenFolder => self.open_picker(PickerMode::OpenFolder),
+        }
+    }
+
+    /// Open a file, re-rooting the window when it lives outside the current
+    /// root (D4). Whitelisted config files open in the enforced editor.
+    fn open_path(&mut self, path: PathBuf) {
+        let path = match path.canonicalize() {
+            Ok(path) => path,
+            Err(e) => {
+                error!("open failed for {}: {e}", path.display());
+                self.set_notice(format!("cannot open {}: {e}", path.display()));
+                return;
+            }
+        };
+        if self.mode == AppMode::Welcome || !path.starts_with(&self.root) {
+            let Some(parent) = path.parent().map(Path::to_path_buf) else {
+                self.set_notice("cannot open a file without a parent folder");
+                return;
+            };
+            if !self.open_root(parent) {
+                return;
+            }
+        }
+        if let Some(parent) = path.parent() {
+            let _ = self.tree.expand_to(parent);
+        }
+        self.tree.select(&path);
+        if config::is_editable(&self.root, &path, &self.settings.editable) {
+            self.open_config(path);
+        } else {
+            self.open_viewer(path, self.active_group_index());
+        }
+    }
+
+    /// Switch this window to `dir` (W3/F5): flush pending config edits, close
+    /// every tab, rebuild the tree, watcher and git state. Returns false and
+    /// surfaces a notice when the switch cannot happen safely.
+    fn open_root(&mut self, dir: PathBuf) -> bool {
+        let dir = match dir.canonicalize() {
+            Ok(dir) => dir,
+            Err(e) => {
+                error!("cannot switch to {}: {e}", dir.display());
+                self.set_notice(format!("cannot open {}: {e}", dir.display()));
+                return false;
+            }
+        };
+        if !dir.is_dir() {
+            self.set_notice(format!("{} is not a folder", dir.display()));
+            return false;
+        }
+        if !self.flush_config_autosave() {
+            self.set_notice("save or reload the pending config changes before switching folders");
+            return false;
+        }
+        if (self.config_edits.is_some() || self.config_error.is_some()) && !self.close_config() {
+            return false;
+        }
+        let closed = self.editor_groups.clear();
+        for path in &closed {
+            self.buffers.evict(path);
+        }
+        self.buffers.evict(&dir); // never cache a directory path
+        self.config_edits = None;
+        self.config_error = None;
+        self.config_error_path = None;
+        self.config_autosave_at = None;
+        self.root = dir;
+        self.title = self
+            .root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("ark")
+            .to_owned();
+        self.tree = FileTree::new(&self.root);
+        if let Some(err) = &self.tree.last_error {
+            error!("tree: {err}");
+        }
+        self.settings = match config::load(&self.root) {
+            Ok(settings) => settings,
+            Err(e) => {
+                error!("ark.toml: {e} — using default editable whitelist");
+                config::Config::default()
+            }
+        };
+        // The old watcher stops on drop (watch.rs); only then create the new
+        // one from the stored proxy.
+        self.watcher = None;
+        self.watcher = match &self.proxy {
+            Some(proxy) => match Watcher::new(&self.root, proxy.clone()) {
+                Ok(watcher) => Some(watcher),
+                Err(e) => {
+                    error!("fs watcher disabled after switching folders: {e}");
+                    None
+                }
+            },
+            None => None,
+        };
+        self.git = None;
+        self.file_diff = None;
+        self.commit = commit::CommitPanel::default();
+        self.search = search::SearchState::default();
+        self.search_queued = None;
+        self.search_inflight = false;
+        if let Some(cancel) = self.search_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.search_generation = self.search_generation.saturating_add(1);
+        self.markdown = MarkdownState::default();
+        self.new_item = None;
+        self.pending_new_item = None;
+        self.file_menu_open = false;
+        self.pane = PaneMode::Viewer;
+        self.activity = frame::ActivityPanel::Explorer;
+        self.term_focused = false;
+        self.fs_dirty = false;
+        self.last_tree_refresh = None;
+        self.flash_until = None;
+        self.flash_path = None;
+        self.mode = AppMode::Workbench;
+        info!("root switched to {}", self.root.display());
+        self.damage.mark_full();
+        self.request_redraw();
+        self.request_git_refresh();
+        if let Some(window) = &self.window {
+            window.set_title(&self.window_title());
+        }
+        true
+    }
+
+    fn window_title(&self) -> String {
+        if self.mode == AppMode::Welcome {
+            "ark".to_owned()
+        } else {
+            format!("ark — {}", self.title)
+        }
+    }
+
+    /// Command that launches the welcome window: this executable plus
+    /// `--welcome` (D1/W4).
+    fn new_window_argv() -> anyhow::Result<(PathBuf, Vec<String>)> {
+        let exe = std::env::current_exe().context("cannot locate the ark executable")?;
+        Ok((exe, vec!["--welcome".to_owned()]))
+    }
+
+    /// Spawn a separate welcome process; failure is logged AND shown in the UI.
+    fn open_new_window(&mut self) {
+        // Tests observe the request; launching a real window from a test would
+        // open a GUI on the developer's desktop.
+        #[cfg(test)]
+        {
+            self.new_window_requests += 1;
+        }
+        #[cfg(not(test))]
+        {
+            let spawned = Self::new_window_argv().and_then(|(exe, args)| {
+                std::process::Command::new(exe)
+                    .args(args)
+                    .spawn()
+                    .context("cannot launch a new ark window")
+            });
+            match spawned {
+                Ok(_) => {
+                    info!("opened a new ark window");
+                    self.clear_notice();
+                }
+                Err(e) => {
+                    error!("new window failed: {e}");
+                    self.set_notice(e.to_string());
+                }
+            }
+        }
+    }
+
+    /// Commit a picker confirmation: pick the folder/file action for its mode.
+    fn apply_picker_confirm(&mut self, mode: PickerMode, path: PathBuf) {
+        match mode {
+            PickerMode::OpenFolder => {
+                self.open_root(path);
+            }
+            PickerMode::ChooseFolder => {
+                let kind = self.pending_new_item.take();
+                if self.open_root(path.clone()) {
+                    if let Some(kind) = kind {
+                        self.request_new_item(kind);
+                    }
+                }
+            }
+            PickerMode::OpenFile => self.open_path(path),
         }
     }
 
@@ -1128,6 +1574,157 @@ impl App {
         self.pointer.x >= 0.0 && self.pointer.y >= 0.0 && self.pointer.x < lw && self.pointer.y < lh
     }
 
+    /// Draw and handle the overlays that sit above the scene: the File menu,
+    /// the modal picker, and the notice strip. Returns their effects; the
+    /// caller applies them after the present (state changes need a new frame).
+    fn draw_overlays(
+        &mut self,
+        layout: &AppLayout,
+        pointer: Pointer,
+        dbl: bool,
+    ) -> (
+        Option<frame::FileMenuEffects>,
+        Option<PickerMode>,
+        picker::PickerEffects,
+        bool,
+    ) {
+        let menu = if self.file_menu_open && self.picker.is_none() {
+            Some(frame::draw_file_menu(
+                &mut self.canvas,
+                &mut self.text,
+                &self.theme,
+                self.scale,
+                layout.ui_scale,
+                layout,
+                pointer,
+            ))
+        } else {
+            None
+        };
+        let (mode, effects) = match self.picker.as_mut() {
+            Some(picker) => {
+                let window = Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: self.canvas.width() as f64 / self.scale,
+                    h: self.canvas.height() as f64 / self.scale,
+                };
+                let effects = picker.draw(
+                    &mut self.canvas,
+                    &mut self.text,
+                    &self.theme,
+                    self.scale,
+                    layout.ui_scale,
+                    window,
+                    pointer,
+                    dbl,
+                );
+                (Some(picker.mode), effects)
+            }
+            None => (None, picker::PickerEffects::default()),
+        };
+        if let Some(notice) = self.notice.clone() {
+            frame::draw_notice(
+                &mut self.canvas,
+                &mut self.text,
+                &self.theme,
+                self.scale,
+                layout.ui_scale,
+                layout,
+                &notice,
+            );
+        }
+        let file_clicked = !self.file_menu_open
+            && pointer.click
+            && frame::file_button_rect(layout).contains(pointer.x, pointer.y);
+        (menu, mode, effects, file_clicked)
+    }
+
+    /// Apply overlay decisions after the frame is presented. The menu and the
+    /// modal own every click while they are open.
+    fn apply_overlay_effects(
+        &mut self,
+        menu: Option<frame::FileMenuEffects>,
+        mode: Option<PickerMode>,
+        effects: picker::PickerEffects,
+    ) {
+        if let Some(menu) = menu {
+            if menu.dismiss {
+                self.file_menu_open = false;
+                self.damage.mark_full();
+                self.request_redraw();
+            } else if let Some(action) = menu.action {
+                self.file_menu_open = false;
+                self.damage.mark_full();
+                self.apply_file_menu_action(action);
+            }
+            return;
+        }
+        if let Some(picker) = self.picker.take() {
+            if effects.cancel {
+                self.pending_new_item = None;
+                info!("picker cancelled");
+                self.damage.mark_full();
+                self.request_redraw();
+                return;
+            }
+            if let Some(path) = effects.confirm {
+                let mode = mode.unwrap_or(picker.mode);
+                drop(picker);
+                self.damage.mark_full();
+                self.apply_picker_confirm(mode, path);
+                return;
+            }
+            // Still open: put it back (navigation/selection may have changed).
+            self.picker = Some(picker);
+            if effects.changed {
+                self.damage.mark_full();
+                self.request_redraw();
+            }
+        }
+    }
+
+    /// The welcome window's own frame: title bar, four Start actions, then the
+    /// shared overlays.
+    fn render_welcome(&mut self, layout: &AppLayout) {
+        let rects = match self.take_render_wave(layout) {
+            RenderWave::None => return,
+            RenderWave::Scene(rects) => rects,
+            RenderWave::Terminal(_) => return,
+        };
+        let overlay_pointer = self.pointer;
+        let mut pointer = overlay_pointer;
+        if self.file_menu_open || self.picker.is_some() {
+            pointer.click = false;
+        }
+        self.pointer.click = false;
+        let dbl = std::mem::take(&mut self.pending_dbl);
+        let welcome = frame::welcome::draw(
+            &mut self.canvas,
+            &mut self.text,
+            &self.theme,
+            self.scale,
+            layout.ui_scale,
+            layout,
+            pointer,
+            pointer.click,
+        );
+        let (menu, mode, picker_effects, file_clicked) =
+            self.draw_overlays(layout, overlay_pointer, dbl);
+        let Some(surface) = self.surface.as_mut() else { return };
+        if render::present(surface, &self.canvas, &rects) && self.smoke {
+            self.pending_exit = true;
+        }
+        self.last_render = Some(Instant::now());
+        if file_clicked {
+            self.toggle_file_menu();
+        }
+        self.apply_overlay_effects(menu, mode, picker_effects);
+        if let Some(action) = welcome.action() {
+            self.apply_welcome_action(action);
+        }
+    }
+
     /// Present one frame: raster pending damage onto the persistent canvas,
     /// blit into the softbuffer buffer, present with damage rects.
     fn render(&mut self) {
@@ -1154,6 +1751,10 @@ impl App {
             self.canvas.resize(size.width, size.height);
             self.damage.mark_full();
             info!("surface resized to {}x{}", size.width, size.height);
+        }
+        if self.mode == AppMode::Welcome {
+            self.render_welcome(&layout);
+            return;
         }
         let rects = match self.take_render_wave(&layout) {
             RenderWave::None => return,
@@ -1208,12 +1809,16 @@ impl App {
             &mut self.editor_groups,
             config_path,
         );
-        let Some(surface) = self.surface.as_mut() else { return };
 
         // Raster the full scene per damage wave (partial damage bounds the
         // PRESENT, not the raster). The frame consumes the armed click and
-        // double-click flags exactly once.
-        let pointer = self.pointer;
+        // double-click flags exactly once. While a menu or modal is open the
+        // scene never sees the click: the overlay owns it.
+        let overlay_pointer = self.pointer;
+        let mut pointer = overlay_pointer;
+        if self.file_menu_open || self.picker.is_some() {
+            pointer.click = false;
+        }
         self.pointer.click = false;
         let dbl = std::mem::take(&mut self.pending_dbl);
         let now = Instant::now();
@@ -1302,6 +1907,8 @@ impl App {
         if !self.term_drag.dragging {
             self.terms.flush_active_resize();
         }
+        let (menu_effects, picker_mode, picker_effects, menu_button_clicked) =
+            self.draw_overlays(&layout, overlay_pointer, dbl);
         let raster_elapsed = render_start.elapsed();
         // Post-raster damage for state changes made during the frame (the
         // marks schedule the next present).
@@ -1331,6 +1938,7 @@ impl App {
         }
 
         // Blit + present (failures are logged, never silent).
+        let Some(surface) = self.surface.as_mut() else { return };
         if render::present(surface, &self.canvas, &rects) && self.smoke {
             self.pending_exit = true;
         }
@@ -1450,6 +2058,10 @@ impl App {
         if let Some(path) = pending_config {
             self.open_config(path);
         }
+        if menu_effects.is_none() && (effects.file_clicked || menu_button_clicked) {
+            self.toggle_file_menu();
+        }
+        self.apply_overlay_effects(menu_effects, picker_mode, picker_effects);
         // The redraw for the just-opened file waits until the surface borrow
         // has ended (request_redraw borrows all of self).
         if need_redraw {
@@ -2704,6 +3316,288 @@ impl App {
             event_loop.set_control_flow(ControlFlow::WaitUntil(d));
         }
     }
+
+    /// Keyboard routing for one pressed key. Extracted from the winit
+    /// `KeyboardInput` arm so tests can pin the precedence order: modal and
+    /// prompt first, then the app-level shortcuts (Ctrl+Shift+N), then the
+    /// focused terminal, then the read-only viewer.
+    fn handle_key_input(
+        &mut self,
+        logical_key: &Key,
+        text: Option<&str>,
+        modifiers: winit::keyboard::ModifiersState,
+    ) {
+        self.reset_caret_blink();
+        if let Some(step) = zoom::key_step(logical_key, modifiers) {
+            self.adjust_zoom(step);
+            return;
+        }
+        if let Some(picker) = &mut self.picker {
+            if picker.handle_key(logical_key, text) {
+                self.damage.mark_full();
+                self.request_redraw();
+            }
+            return;
+        }
+        if self.file_menu_open {
+            // Any key dismisses the menu (F1); no shortcut fires here.
+            self.file_menu_open = false;
+            self.damage.mark_full();
+            self.request_redraw();
+            return;
+        }
+        if self.mode == AppMode::Welcome {
+            // The welcome window has no workbench surfaces: only the
+            // new-window shortcut is meaningful there.
+            if is_new_window_shortcut(logical_key, &modifiers) {
+                self.open_new_window();
+            }
+            return;
+        }
+        if self.new_item.is_some() {
+            let mods = modifiers;
+            if mods.control_key()
+                && matches!(
+                    logical_key,
+                    winit::keyboard::Key::Character(s) if s.eq_ignore_ascii_case("v")
+                )
+            {
+                let result = clipboard::paste_single_line(ui::TEXT_INPUT_MAX_CHARS)
+                    .map(|text| {
+                        let prompt = self.new_item.as_mut().expect("checked prompt");
+                        let changed = prompt.input.insert_with_cap(&text, ui::TEXT_INPUT_MAX_CHARS);
+                        if changed {
+                            prompt.error = None;
+                        }
+                        changed
+                    });
+                match result {
+                    Ok(_) => {}
+                    Err(e) => {
+                        if let Some(prompt) = &mut self.new_item {
+                            prompt.error = Some(format!("Clipboard paste failed: {e}"));
+                        }
+                        error!("new-item clipboard paste failed: {e}");
+                    }
+                }
+                self.damage.mark_full();
+                self.request_redraw();
+                return;
+            }
+            let handled = self.handle_new_item_key(
+                logical_key,
+                text,
+            );
+            if handled {
+                self.damage.mark_full();
+                self.request_redraw();
+            }
+            return;
+        }
+        if self.terms.menu_open {
+            self.terms.menu_open = false;
+            self.term_focused = self.terms.is_open();
+            self.damage.mark_full();
+            self.request_redraw();
+            return;
+        }
+        let ctrl = modifiers.control_key();
+        if ctrl && is_new_window_shortcut(logical_key, &modifiers) {
+            self.open_new_window();
+            return;
+        }
+        // App-level shortcuts: work whether or not the shell has focus.
+        if ctrl {
+            let state = modifiers;
+            if state.shift_key()
+                && matches!(
+                    logical_key,
+                    winit::keyboard::Key::Character(s) if s == "`" || s == "~"
+                )
+            {
+                if state.alt_key() {
+                    self.open_terminal_window();
+                } else {
+                    self.open_terminal_tab();
+                }
+                return;
+            }
+            if let winit::keyboard::Key::Character(s) = logical_key {
+                match s.as_str() {
+                    "t" | "T" => {
+                        self.open_terminal_tab();
+                        return;
+                    }
+                    "w" | "W" => {
+                        if self.close_active_editor_tab() {
+                            return;
+                        }
+                        self.close_terminal_tab();
+                        return;
+                    }
+                    "s" | "S" if self.pane == PaneMode::Config => {
+                        self.save_config();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // M8: the focused commit-message field consumes editing keys
+        // (Escape blurs). It sits in the left panel and can hold focus
+        // while a config editor is shown on the right.
+        if self.commit.message.focused {
+            let is_paste = ctrl
+                && matches!(
+                    logical_key,
+                    winit::keyboard::Key::Character(s) if s.eq_ignore_ascii_case("v")
+                );
+            if is_paste {
+                match clipboard::paste_single_line(ui::TEXT_INPUT_MAX_CHARS) {
+                    Ok(text) => {
+                        let changed = self.commit.message.insert_with_cap(
+                            &text,
+                            ui::TEXT_INPUT_MAX_CHARS,
+                        );
+                        if changed {
+                            self.commit.error = None;
+                        }
+                    }
+                    Err(e) => {
+                        self.commit.error = Some(format!("Clipboard paste failed: {e}"));
+                        error!("commit clipboard paste failed: {e}");
+                    }
+                }
+                self.damage.mark_full();
+                self.request_redraw();
+                return;
+            }
+            if self.commit.handle_key(logical_key, text) {
+                self.damage.mark_full();
+                self.request_redraw();
+            }
+            return;
+        }
+        if self.activity == frame::ActivityPanel::Search && self.search.input.focused {
+            let is_paste = ctrl
+                && matches!(
+                    logical_key,
+                    winit::keyboard::Key::Character(s) if s.eq_ignore_ascii_case("v")
+                );
+            if is_paste {
+                match clipboard::paste_single_line(ui::TEXT_INPUT_MAX_CHARS) {
+                    Ok(text) => {
+                        if self.search.input.insert_with_cap(&text, ui::TEXT_INPUT_MAX_CHARS) {
+                            self.search.scroll = 0.0;
+                            self.request_search(self.search.input.text.clone());
+                        }
+                    }
+                    Err(e) => {
+                        self.search.status = format!("Clipboard paste failed: {e}");
+                        error!("search clipboard paste failed: {e}");
+                    }
+                }
+                self.damage.mark_full();
+                self.request_redraw();
+                return;
+            }
+            if self.handle_search_key(logical_key, text) {
+                self.damage.mark_full();
+                self.request_redraw();
+            }
+            return;
+        }
+        // M9: the config editor owns the keyboard while its pane is
+        // active (Ctrl+Z/Y/A/C are handled inside).
+        if self.pane == PaneMode::Config {
+            let mods = modifiers;
+            if let Some(editor) = &mut self.config_edits {
+                if editor.handle_key(logical_key, text, &mods) {
+                    self.schedule_config_autosave();
+                    self.damage.mark_full();
+                    self.request_redraw();
+                }
+            }
+            return;
+        }
+        // Focused terminal: every other key goes to the shell (Ctrl+C
+        // included — it is SIGINT there, not copy).
+        if self.terms.is_open() && self.term_focused {
+            let is_copy = ctrl
+                && modifiers.shift_key()
+                && matches!(
+                    logical_key,
+                    winit::keyboard::Key::Character(s) if s.eq_ignore_ascii_case("c")
+                );
+            if is_copy {
+                if !self.copy_terminal_selection() {
+                    info!("nothing selected to copy from terminal");
+                }
+                return;
+            }
+            if let Some(term) = self.terms.active_mut() {
+                let mode = term.mode();
+                let is_paste = ctrl
+                    && modifiers.shift_key()
+                    && matches!(
+                        logical_key,
+                        winit::keyboard::Key::Character(s) if s.eq_ignore_ascii_case("v")
+                    );
+                if is_paste {
+                    match clipboard::paste_text(term::MAX_PASTE_BYTES)
+                        .and_then(|text| term::encode_paste(&mode, &text))
+                    {
+                        Ok(bytes) => term.key_input(&bytes),
+                        Err(e) => error!("terminal clipboard paste failed: {e}"),
+                    }
+                    return;
+                }
+                let bytes = term::encode_key(
+                    logical_key,
+                    text,
+                    &modifiers,
+                    &mode,
+                );
+                if !bytes.is_empty() {
+                    term.key_input(&bytes);
+                }
+            }
+            return;
+        }
+        // M4 keyboard surface: Ctrl+C copies the viewer selection.
+        if !ctrl {
+            return;
+        }
+        let is_c = matches!(logical_key, winit::keyboard::Key::Character(s) if s == "c");
+        let is_v = matches!(logical_key, winit::keyboard::Key::Character(s) if s == "v");
+        if is_v {
+            info!("paste ignored: code and Markdown source are read-only");
+            return;
+        }
+        if !is_c {
+            return;
+        }
+        let copied = self.active_path().map(|path| {
+            let config_path = self.config_path();
+            let visible: Vec<PathBuf> = self
+                .editor_groups
+                .visible_paths()
+                .into_iter()
+                .filter(|path| Some(*path) != config_path.as_deref())
+                .map(Path::to_path_buf)
+                .collect();
+            let pins: Vec<&Path> = visible.iter().map(PathBuf::as_path).collect();
+            self.buffers
+                .get_or_open_pinned(&path, &pins)
+                .map_err(std::io::Error::other)
+                .and_then(|viewer| clipboard::copy_viewer_selection(&*viewer))
+        });
+        match copied {
+            Some(Ok(n)) => info!("copied {n} chars to the clipboard"),
+            Some(Err(e)) => error!("copy failed: {e}"),
+            None => info!("nothing selected to copy"),
+        }
+    }
 }
 
 impl ApplicationHandler<Wake> for App {
@@ -2712,7 +3606,7 @@ impl ApplicationHandler<Wake> for App {
             return; // already bootstrapped
         }
         let attrs = Window::default_attributes()
-            .with_title(format!("ark — {}", self.title))
+            .with_title(self.window_title())
             .with_inner_size(winit::dpi::LogicalSize::new(1024.0, 768.0))
             .with_min_inner_size(winit::dpi::LogicalSize::new(400.0, 300.0));
 
@@ -2748,7 +3642,9 @@ impl ApplicationHandler<Wake> for App {
                 self.request_redraw();
                 // M7: status on open — dispatched here (the loop is live);
                 // send_event before run_app is dropped by winit.
-                self.request_git_refresh();
+                if self.mode == AppMode::Workbench {
+                    self.request_git_refresh();
+                }
                 self.schedule_auto_update_check(event_loop);
                 // Catch fs events that fired during startup (their wake was
                 // coalesced away before the loop existed).
@@ -2966,6 +3862,15 @@ impl ApplicationHandler<Wake> for App {
                 self.request_redraw();
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                // An open overlay owns the mouse: still arm the click for the
+                // menu/picker (they need it to dismiss/confirm), but never let
+                // a press reach the terminal or editor beneath.
+                if self.picker.is_some() || self.file_menu_open {
+                    self.track_pointer_click(state);
+                    self.damage.mark_full();
+                    self.request_redraw();
+                    return;
+                }
                 if state == ElementState::Pressed {
                     self.reset_caret_blink();
                 }
@@ -3060,31 +3965,7 @@ impl ApplicationHandler<Wake> for App {
                     self.term_focused = true;
                     self.commit.message.focused = false;
                 }
-                match state {
-                    ElementState::Pressed => self.pointer.down = true,
-                    ElementState::Released => {
-                        // A completed press→release arms `pointer.click` for
-                        // the next render pass (render clears it). A click
-                        // completing a double-click (same spot, inside the
-                        // time window) arms `pending_dbl` alongside.
-                        let was_down = self.pointer.down;
-                        self.pointer.down = false;
-                        if was_down && self.pointer_in_window() {
-                            self.pointer.click = true;
-                            let now = Instant::now();
-                            let (x, y) = (self.pointer.x, self.pointer.y);
-                            self.pending_dbl = match self.last_click {
-                                Some((t, lx, ly)) => {
-                                    now.duration_since(t).as_millis() < DBL_CLICK_MS
-                                        && (lx - x).abs() < DBL_CLICK_SLOP
-                                        && (ly - y).abs() < DBL_CLICK_SLOP
-                                }
-                                None => false,
-                            };
-                            self.last_click = Some((now, x, y));
-                        }
-                    }
-                }
+                self.track_pointer_click(state);
                 if terminal_drag_finished {
                     if let Some(layout) = layout.as_ref() {
                         self.mark_terminal_resize_damage(layout);
@@ -3095,6 +3976,15 @@ impl ApplicationHandler<Wake> for App {
                 self.request_redraw();
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                if self.picker.is_some() {
+                    if let Some(dy) = wheel_scroll_px(&delta) {
+                        if self.picker.as_mut().is_some_and(|picker| picker.wheel(dy)) {
+                            self.damage.mark_full();
+                            self.request_redraw();
+                        }
+                    }
+                    return;
+                }
                 if self.modifiers.state().control_key() {
                     if let Some(step) = zoom::wheel_step(&delta) {
                         self.adjust_zoom(step);
@@ -3271,250 +4161,7 @@ impl ApplicationHandler<Wake> for App {
                 if event.state != ElementState::Pressed {
                     return;
                 }
-                self.reset_caret_blink();
-                if let Some(step) = zoom::key_step(&event.logical_key, self.modifiers.state()) {
-                    self.adjust_zoom(step);
-                    return;
-                }
-                if self.new_item.is_some() {
-                    let mods = self.modifiers.state();
-                    if mods.control_key()
-                        && matches!(
-                            &event.logical_key,
-                            winit::keyboard::Key::Character(s) if s.eq_ignore_ascii_case("v")
-                        )
-                    {
-                        let result = clipboard::paste_single_line(ui::TEXT_INPUT_MAX_CHARS)
-                            .map(|text| {
-                                let prompt = self.new_item.as_mut().expect("checked prompt");
-                                let changed = prompt.input.insert_with_cap(&text, ui::TEXT_INPUT_MAX_CHARS);
-                                if changed {
-                                    prompt.error = None;
-                                }
-                                changed
-                            });
-                        match result {
-                            Ok(_) => {}
-                            Err(e) => {
-                                if let Some(prompt) = &mut self.new_item {
-                                    prompt.error = Some(format!("Clipboard paste failed: {e}"));
-                                }
-                                error!("new-item clipboard paste failed: {e}");
-                            }
-                        }
-                        self.damage.mark_full();
-                        self.request_redraw();
-                        return;
-                    }
-                    let handled = self.handle_new_item_key(
-                        &event.logical_key,
-                        event.text.as_deref(),
-                    );
-                    if handled {
-                        self.damage.mark_full();
-                        self.request_redraw();
-                    }
-                    return;
-                }
-                if self.terms.menu_open {
-                    self.terms.menu_open = false;
-                    self.term_focused = self.terms.is_open();
-                    self.damage.mark_full();
-                    self.request_redraw();
-                    return;
-                }
-                let ctrl = self.modifiers.state().control_key();
-                // App-level shortcuts: work whether or not the shell has focus.
-                if ctrl {
-                    let state = self.modifiers.state();
-                    if state.shift_key()
-                        && matches!(
-                            &event.logical_key,
-                            winit::keyboard::Key::Character(s) if s == "`" || s == "~"
-                        )
-                    {
-                        if state.alt_key() {
-                            self.open_terminal_window();
-                        } else {
-                            self.open_terminal_tab();
-                        }
-                        return;
-                    }
-                    if let winit::keyboard::Key::Character(s) = &event.logical_key {
-                        match s.as_str() {
-                            "t" | "T" => {
-                                self.open_terminal_tab();
-                                return;
-                            }
-                            "w" | "W" => {
-                                if self.close_active_editor_tab() {
-                                    return;
-                                }
-                                self.close_terminal_tab();
-                                return;
-                            }
-                            "s" | "S" if self.pane == PaneMode::Config => {
-                                self.save_config();
-                                return;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                // M8: the focused commit-message field consumes editing keys
-                // (Escape blurs). It sits in the left panel and can hold focus
-                // while a config editor is shown on the right.
-                if self.commit.message.focused {
-                    let is_paste = ctrl
-                        && matches!(
-                            &event.logical_key,
-                            winit::keyboard::Key::Character(s) if s.eq_ignore_ascii_case("v")
-                        );
-                    if is_paste {
-                        match clipboard::paste_single_line(ui::TEXT_INPUT_MAX_CHARS) {
-                            Ok(text) => {
-                                let changed = self.commit.message.insert_with_cap(
-                                    &text,
-                                    ui::TEXT_INPUT_MAX_CHARS,
-                                );
-                                if changed {
-                                    self.commit.error = None;
-                                }
-                            }
-                            Err(e) => {
-                                self.commit.error = Some(format!("Clipboard paste failed: {e}"));
-                                error!("commit clipboard paste failed: {e}");
-                            }
-                        }
-                        self.damage.mark_full();
-                        self.request_redraw();
-                        return;
-                    }
-                    if self.commit.handle_key(&event.logical_key, event.text.as_deref()) {
-                        self.damage.mark_full();
-                        self.request_redraw();
-                    }
-                    return;
-                }
-                if self.activity == frame::ActivityPanel::Search && self.search.input.focused {
-                    let is_paste = ctrl
-                        && matches!(
-                            &event.logical_key,
-                            winit::keyboard::Key::Character(s) if s.eq_ignore_ascii_case("v")
-                        );
-                    if is_paste {
-                        match clipboard::paste_single_line(ui::TEXT_INPUT_MAX_CHARS) {
-                            Ok(text) => {
-                                if self.search.input.insert_with_cap(&text, ui::TEXT_INPUT_MAX_CHARS) {
-                                    self.search.scroll = 0.0;
-                                    self.request_search(self.search.input.text.clone());
-                                }
-                            }
-                            Err(e) => {
-                                self.search.status = format!("Clipboard paste failed: {e}");
-                                error!("search clipboard paste failed: {e}");
-                            }
-                        }
-                        self.damage.mark_full();
-                        self.request_redraw();
-                        return;
-                    }
-                    if self.handle_search_key(&event.logical_key, event.text.as_deref()) {
-                        self.damage.mark_full();
-                        self.request_redraw();
-                    }
-                    return;
-                }
-                // M9: the config editor owns the keyboard while its pane is
-                // active (Ctrl+Z/Y/A/C are handled inside).
-                if self.pane == PaneMode::Config {
-                    let mods = self.modifiers.state();
-                    if let Some(editor) = &mut self.config_edits {
-                        if editor.handle_key(&event.logical_key, event.text.as_deref(), &mods) {
-                            self.schedule_config_autosave();
-                            self.damage.mark_full();
-                            self.request_redraw();
-                        }
-                    }
-                    return;
-                }
-                // Focused terminal: every other key goes to the shell (Ctrl+C
-                // included — it is SIGINT there, not copy).
-                if self.terms.is_open() && self.term_focused {
-                    let is_copy = ctrl
-                        && self.modifiers.state().shift_key()
-                        && matches!(
-                            &event.logical_key,
-                            winit::keyboard::Key::Character(s) if s.eq_ignore_ascii_case("c")
-                        );
-                    if is_copy {
-                        if !self.copy_terminal_selection() {
-                            info!("nothing selected to copy from terminal");
-                        }
-                        return;
-                    }
-                    if let Some(term) = self.terms.active_mut() {
-                        let mode = term.mode();
-                        let is_paste = ctrl
-                            && self.modifiers.state().shift_key()
-                            && matches!(
-                                &event.logical_key,
-                                winit::keyboard::Key::Character(s) if s.eq_ignore_ascii_case("v")
-                            );
-                        if is_paste {
-                            match clipboard::paste_text(term::MAX_PASTE_BYTES)
-                                .and_then(|text| term::encode_paste(&mode, &text))
-                            {
-                                Ok(bytes) => term.key_input(&bytes),
-                                Err(e) => error!("terminal clipboard paste failed: {e}"),
-                            }
-                            return;
-                        }
-                        let bytes = term::encode_key(
-                            &event.logical_key,
-                            event.text.as_deref(),
-                            &self.modifiers.state(),
-                            &mode,
-                        );
-                        if !bytes.is_empty() {
-                            term.key_input(&bytes);
-                        }
-                    }
-                    return;
-                }
-                // M4 keyboard surface: Ctrl+C copies the viewer selection.
-                if !ctrl {
-                    return;
-                }
-                let is_c = matches!(&event.logical_key, winit::keyboard::Key::Character(s) if s == "c");
-                let is_v = matches!(&event.logical_key, winit::keyboard::Key::Character(s) if s == "v");
-                if is_v {
-                    info!("paste ignored: code and Markdown source are read-only");
-                    return;
-                }
-                if !is_c {
-                    return;
-                }
-                let copied = self.active_path().map(|path| {
-                    let config_path = self.config_path();
-                    let visible: Vec<PathBuf> = self
-                        .editor_groups
-                        .visible_paths()
-                        .into_iter()
-                        .filter(|path| Some(*path) != config_path.as_deref())
-                        .map(Path::to_path_buf)
-                        .collect();
-                    let pins: Vec<&Path> = visible.iter().map(PathBuf::as_path).collect();
-                    self.buffers
-                        .get_or_open_pinned(&path, &pins)
-                        .map_err(std::io::Error::other)
-                        .and_then(|viewer| clipboard::copy_viewer_selection(&*viewer))
-                });
-                match copied {
-                    Some(Ok(n)) => info!("copied {n} chars to the clipboard"),
-                    Some(Err(e)) => error!("copy failed: {e}"),
-                    None => info!("nothing selected to copy"),
-                }
+                self.handle_key_input(&event.logical_key, event.text.as_deref(), self.modifiers.state());
             }
             WindowEvent::RedrawRequested => self.render(),
             _ => {}
@@ -3529,16 +4176,6 @@ fn main() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
 
-    let root: &Path = cli.path.as_deref().unwrap_or(Path::new("."));
-    let root = root
-        .canonicalize()
-        .with_context(|| format!("cannot open project path {}", root.display()))?;
-    if !root.is_dir() {
-        bail!("{} is not a directory", root.display());
-    }
-
-    info!("ark {} starting (root: {})", env!("CARGO_PKG_VERSION"), root.display());
-
     // Automated-verification hook: `ARK_SMOKE=1` exits after the first frame
     // is presented (see App::render / about_to_wait).
     let smoke = std::env::var("ARK_SMOKE").is_ok();
@@ -3550,6 +4187,24 @@ fn main() -> anyhow::Result<()> {
         .build()
         .context("event loop creation")?;
     let proxy: EventLoopProxy<Wake> = event_loop.create_proxy();
+
+    if cli.welcome {
+        info!("ark {} starting (welcome window)", env!("CARGO_PKG_VERSION"));
+        let mut app = App::new_welcome(smoke, Some(proxy));
+        event_loop.run_app(&mut app).context("event loop error")?;
+        return Ok(());
+    }
+
+    let root: &Path = cli.path.as_deref().unwrap_or(Path::new("."));
+    let root = root
+        .canonicalize()
+        .with_context(|| format!("cannot open project path {}", root.display()))?;
+    if !root.is_dir() {
+        bail!("{} is not a directory", root.display());
+    }
+
+    info!("ark {} starting (root: {})", env!("CARGO_PKG_VERSION"), root.display());
+
     let watcher = match Watcher::new(&root, proxy.clone()) {
         Ok(w) => Some(w),
         Err(e) => {

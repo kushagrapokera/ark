@@ -708,8 +708,19 @@ fn title_bar_removes_menus_and_navigation() {
         None,
     );
 
+    // The only title-bar navigation is the intentional File button at the
+    // left; the space between it and the right-side controls stays empty.
+    let file = file_button_rect(&layout);
+    assert!(file.x < 100.0, "File sits at the left edge, got {:?}", file);
     assert_eq!(
-        crate::ui::testutil::count_not_color_in(&canvas, theme.surface_chrome, 40, 0, 900, 36),
+        crate::ui::testutil::count_not_color_in(
+            &canvas,
+            theme.surface_chrome,
+            (file.x + file.w + 8.0) as u32,
+            0,
+            (layout.title_bar.w - 160.0) as u32,
+            36
+        ),
         0,
         "File/Edit/Selection/View/Go, More, Back, and Forward are gone"
     );
@@ -876,6 +887,7 @@ fn frame_update_actions_reach_effects() {
         Some(PathBuf::from("/helper")),
     );
     let title = chrome::title_bar_actions(&layout).update;
+    // No update pending: the pill is hidden and the click does nothing.
     let effects = draw_static_frame_full(
         &mut canvas,
         &mut text,
@@ -895,10 +907,38 @@ fn frame_update_actions_reach_effects() {
         None,
         Some(&controller),
     );
-    assert_eq!(effects.update_action, Some(crate::update_process::UpdateAction::Check));
+    assert_eq!(
+        effects.update_action, None,
+        "no update pill until an update exists"
+    );
+
+    controller.ui.state = ark::update::UpdateState::Available;
+    let effects = draw_static_frame_full(
+        &mut canvas,
+        &mut text,
+        &theme,
+        &mut tree,
+        &layout,
+        Pointer {
+            x: title.x + title.w / 2.0,
+            y: title.y + title.h / 2.0,
+            down: false,
+            click: true,
+        },
+        &[],
+        None,
+        ActivityPanel::Explorer,
+        None,
+        None,
+        Some(&controller),
+    );
+    assert_eq!(
+        effects.update_action,
+        Some(crate::update_process::UpdateAction::TogglePanel),
+        "the blue pill opens the update panel"
+    );
 
     controller.ui.open = true;
-    controller.ui.state = ark::update::UpdateState::Available;
     controller.ui.version = Some(ark::update::Version::parse("0.1.1").unwrap());
     let panel = update::panel_layout(&layout, false);
     let effects = draw_static_frame_full(
@@ -3518,4 +3558,287 @@ fn viewer_offset_self_heals_before_hit_testing() {
         0,
         "offset clamped to max(1 line − 33-row viewport) = 0"
     );
+}
+
+// ---- File button + File menu (F1–F5) ----
+
+#[test]
+fn file_button_follows_the_title_bar_responsive_gate() {
+    let wide = app_layout(1024.0, 768.0, 304.0);
+    let button = file_button_rect(&wide);
+    assert!(button.w > 0.0, "File button visible in a normal window");
+    assert!(button.x > wide.title_bar.x && button.x + button.w <= wide.title_bar.w);
+    let narrow = app_layout(600.0, 768.0, 304.0);
+    assert_eq!(file_button_rect(&narrow).w, 0.0, "hidden below 720 px");
+    assert!(chrome::file_menu_layout(&narrow).is_none());
+}
+
+#[test]
+fn file_button_click_reaches_the_frame_effects() {
+    let (_d, mut tree) = scene_fixture("file-button");
+    let theme = frame_theme();
+    let layout = app_layout(1024.0, 768.0, 304.0);
+    let mut canvas = Canvas::new(1024, 768);
+    let mut text = TextSystem::new();
+    let button = file_button_rect(&layout);
+    let effects = draw_static_frame(
+        &mut canvas,
+        &mut text,
+        &theme,
+        &mut tree,
+        &layout,
+        Pointer {
+            x: button.x + button.w / 2.0,
+            y: button.y + button.h / 2.0,
+            down: false,
+            click: true,
+        },
+        &[],
+        None,
+    );
+    assert!(effects.file_clicked);
+}
+
+#[test]
+fn file_menu_rows_map_to_their_actions() {
+    let theme = frame_theme();
+    let layout = app_layout(1024.0, 768.0, 304.0);
+    let (_panel, rows) = chrome::file_menu_layout(&layout).expect("menu layout");
+    let expected = [
+        FileMenuAction::NewFile,
+        FileMenuAction::NewFolder,
+        FileMenuAction::NewWindow,
+        FileMenuAction::OpenFile,
+        FileMenuAction::OpenFolder,
+    ];
+    for (row, action) in rows.iter().zip(expected) {
+        let mut canvas = Canvas::new(1024, 768);
+        let mut text = TextSystem::new();
+        let effects = draw_file_menu(
+            &mut canvas,
+            &mut text,
+            &theme,
+            1.0,
+            layout.ui_scale,
+            &layout,
+            Pointer {
+                x: row.x + row.w / 2.0,
+                y: row.y + row.h / 2.0,
+                down: false,
+                click: true,
+            },
+        );
+        assert_eq!(effects.action, Some(action));
+        assert!(!effects.dismiss);
+    }
+}
+
+#[test]
+fn clicking_outside_the_file_menu_dismisses_it() {
+    let theme = frame_theme();
+    let layout = app_layout(1024.0, 768.0, 304.0);
+    let mut canvas = Canvas::new(1024, 768);
+    let mut text = TextSystem::new();
+    let effects = draw_file_menu(
+        &mut canvas,
+        &mut text,
+        &theme,
+        1.0,
+        layout.ui_scale,
+        &layout,
+        Pointer {
+            x: layout.workbench.x + layout.workbench.w - 10.0,
+            y: layout.workbench.y + layout.workbench.h - 10.0,
+            down: false,
+            click: true,
+        },
+    );
+    assert!(effects.dismiss);
+    assert_eq!(effects.action, None);
+}
+
+#[test]
+fn file_menu_shows_the_new_window_shortcut_hint() {
+    let labels: Vec<_> = chrome::FILE_MENU_ITEMS.iter().map(|(label, _, _, _)| *label).collect();
+    assert_eq!(
+        labels,
+        vec!["New File", "New Folder", "New Ark Window", "Open File...", "Open Folder..."]
+    );
+    let hint = chrome::FILE_MENU_ITEMS
+        .iter()
+        .find(|(label, _, _, _)| *label == "New Ark Window")
+        .map(|(_, shortcut, _, _)| *shortcut);
+    assert_eq!(hint, Some("Ctrl+Shift+N"));
+}
+
+#[test]
+fn file_button_clears_the_other_title_bar_actions() {
+    let layout = app_layout(1024.0, 768.0, 304.0);
+    let button = file_button_rect(&layout);
+    let actions = chrome::title_bar_actions(&layout);
+    for other in [actions.explorer, actions.terminal, actions.update] {
+        assert!(
+            button.x + button.w <= other.x,
+            "File button {:?} must stay left of {:?}",
+            button,
+            other
+        );
+    }
+}
+
+#[test]
+fn file_menu_paints_its_rows_over_the_scene() {
+    let theme = frame_theme();
+    let layout = app_layout(1024.0, 768.0, 304.0);
+    let (panel, _rows) = chrome::file_menu_layout(&layout).expect("menu layout");
+    let mut canvas = Canvas::new(1024, 768);
+    let mut text = TextSystem::new();
+    let effects = draw_file_menu(
+        &mut canvas,
+        &mut text,
+        &theme,
+        1.0,
+        layout.ui_scale,
+        &layout,
+        Pointer::default(),
+    );
+    assert_eq!(effects.action, None);
+    let ink = crate::ui::testutil::count_not_color_in(
+        &canvas,
+        theme.surface_chrome,
+        panel.x as u32 + 2,
+        panel.y as u32 + 2,
+        (panel.x + panel.w) as u32 - 2,
+        (panel.y + panel.h) as u32 - 2,
+    );
+    assert!(ink > 0, "menu rows/text must be visible");
+}
+
+// ---- title-bar File position + update pill ----
+
+#[test]
+fn file_button_sits_at_the_left_edge_after_the_logo() {
+    let layout = app_layout(1024.0, 768.0, 304.0);
+    let button = file_button_rect(&layout);
+    assert_eq!(button.x, 40.0, "File follows the 24 px logo");
+    assert!(button.x + button.w < layout.title_bar.w / 2.0);
+}
+
+#[test]
+fn update_pill_is_hidden_without_a_pending_update() {
+    let (_d, mut tree) = scene_fixture("update-hidden");
+    let mut theme = frame_theme();
+    theme.surface_chrome = (1, 1, 1);
+    theme.accent = (0, 122, 204);
+    let layout = app_layout(1024.0, 768.0, 304.0);
+    let rect = chrome::title_bar_actions(&layout).update;
+    let mut canvas = Canvas::new(1024, 768);
+    let mut text = TextSystem::new();
+    for state in [
+        ark::update::UpdateState::Idle,
+        ark::update::UpdateState::Checking,
+        ark::update::UpdateState::Failed,
+    ] {
+        let install_layout = ark::update::InstallLayout::new(
+            PathBuf::from("/data"),
+            PathBuf::from("/bin"),
+            PathBuf::from("/state"),
+            PathBuf::from("/cache"),
+            PathBuf::from("/config"),
+        );
+        let mut controller = crate::update_process::UpdateController::new(
+            Some(install_layout),
+            Some(PathBuf::from("/helper")),
+        );
+        controller.ui.state = state;
+        draw_static_frame_full(
+            &mut canvas,
+            &mut text,
+            &theme,
+            &mut tree,
+            &layout,
+            Pointer::default(),
+            &[],
+            None,
+            ActivityPanel::Explorer,
+            None,
+            None,
+            Some(&controller),
+        );
+        assert_eq!(
+            count_color_in(
+                &canvas,
+                theme.accent,
+                rect.x as u32,
+                rect.y as u32,
+                (rect.x + rect.w) as u32,
+                (rect.y + rect.h) as u32,
+            ),
+            0,
+            "no blue box while no update exists ({state:?})"
+        );
+    }
+}
+
+#[test]
+fn update_pill_is_a_blue_box_with_a_white_update_label() {
+    let (_d, mut tree) = scene_fixture("update-pill");
+    let mut theme = frame_theme();
+    theme.surface_chrome = (1, 1, 1);
+    theme.accent = (0, 122, 204);
+    theme.on_accent = (255, 255, 255);
+    let layout = app_layout(1024.0, 768.0, 304.0);
+    let rect = chrome::title_bar_actions(&layout).update;
+    let mut canvas = Canvas::new(1024, 768);
+    let mut text = TextSystem::new();
+    let install_layout = ark::update::InstallLayout::new(
+        PathBuf::from("/data"),
+        PathBuf::from("/bin"),
+        PathBuf::from("/state"),
+        PathBuf::from("/cache"),
+        PathBuf::from("/config"),
+    );
+    let mut controller = crate::update_process::UpdateController::new(
+        Some(install_layout),
+        Some(PathBuf::from("/helper")),
+    );
+    controller.ui.state = ark::update::UpdateState::Available;
+    draw_static_frame_full(
+        &mut canvas,
+        &mut text,
+        &theme,
+        &mut tree,
+        &layout,
+        Pointer::default(),
+        &[],
+        None,
+        ActivityPanel::Explorer,
+        None,
+        None,
+        Some(&controller),
+    );
+    let blue = count_color_in(
+        &canvas,
+        theme.accent,
+        rect.x as u32,
+        rect.y as u32,
+        (rect.x + rect.w) as u32,
+        (rect.y + rect.h) as u32,
+    );
+    assert!(blue > 500, "blue pill fill covers the box, got {blue}");
+    let white = count_color_in(
+        &canvas,
+        theme.on_accent,
+        (rect.x + 4.0) as u32,
+        (rect.y + 4.0) as u32,
+        (rect.x + rect.w - 4.0) as u32,
+        (rect.y + rect.h - 4.0) as u32,
+    );
+    assert!(white > 0, "the Update label is painted in white");
+}
+
+#[test]
+fn update_pill_hides_under_the_narrow_title_bar_gate() {
+    let narrow = app_layout(600.0, 768.0, 304.0);
+    assert_eq!(chrome::title_bar_actions(&narrow).update.w, 0.0);
 }

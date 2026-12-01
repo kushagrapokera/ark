@@ -316,6 +316,10 @@ pub struct Terminal {
     exited: bool,
     caret_visible: bool,
     selection_dragging: bool,
+    /// Test-only: how many key writes reached the PTY (proves a shortcut did
+    /// not leak bytes to the shell).
+    #[cfg(test)]
+    pub(crate) key_inputs: usize,
 }
 
 impl Drop for Terminal {
@@ -575,6 +579,8 @@ impl Terminal {
             exited: false,
             caret_visible: true,
             selection_dragging: false,
+            #[cfg(test)]
+            key_inputs: 0,
         })
     }
 
@@ -668,6 +674,10 @@ impl Terminal {
 
     /// Write raw input bytes to the shell (already encoded by the caller).
     pub fn key_input(&mut self, bytes: &[u8]) {
+        #[cfg(test)]
+        {
+            self.key_inputs += 1;
+        }
         if let Err(e) = write_terminal_input(&self.writer, bytes) {
             // Writes race the shell's exit — logged, never fatal.
             log::debug!("terminal write failed: {e}");
@@ -1384,6 +1394,12 @@ impl TerminalTabs {
 
     pub fn active_mut(&mut self) -> Option<&mut Terminal> {
         self.tabs.get_mut(self.active)
+    }
+
+    /// Attach an already-spawned terminal (tests only; no event-loop proxy).
+    #[cfg(test)]
+    pub(crate) fn attach_for_test(&mut self, term: Terminal) {
+        self.push_tab(term);
     }
 
     pub fn set_caret_visible(&mut self, visible: bool) {

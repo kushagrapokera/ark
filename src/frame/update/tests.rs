@@ -54,7 +54,8 @@ fn title_button_reports_check_or_open_action() {
     );
     assert_eq!(
         title_action(&layout, pointer, &controller),
-        Some(UpdateAction::Check)
+        None,
+        "no update exists yet, so the pill is hidden and inert"
     );
     controller.ui.state = ark::update::UpdateState::Available;
     assert_eq!(

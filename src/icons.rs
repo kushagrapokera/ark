@@ -38,6 +38,7 @@ pub enum Icon {
     Plus,
     Close,
     Refresh,
+    #[allow(dead_code)] // title bar now shows a text pill; icon kept for tests/tooling
     Update,
     Collapse,
     NewFile,

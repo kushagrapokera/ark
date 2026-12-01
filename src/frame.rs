@@ -25,6 +25,7 @@ use crate::viewer::{self, Viewer, LINE_H};
 
 mod chrome;
 pub mod update;
+pub mod welcome;
 #[cfg(test)]
 mod zoom_tests;
 
@@ -90,6 +91,16 @@ impl Default for LayoutVisibility {
 pub enum LayoutAction {
     ToggleExplorer,
     ToggleTerminal,
+}
+
+/// One title-bar File-menu action (F1–F5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileMenuAction {
+    NewFile,
+    NewFolder,
+    NewWindow,
+    OpenFile,
+    OpenFolder,
 }
 
 /// Geometry of one frame in LOGICAL px, derived from the window size and
@@ -915,6 +926,8 @@ pub struct FrameEffects {
     pub group_split_moved: bool,
     /// A title-bar layout action was selected.
     pub layout_action: Option<LayoutAction>,
+    /// The title-bar "File" button was clicked.
+    pub file_clicked: bool,
     /// A title-bar or update-panel action was selected.
     pub update_action: Option<UpdateAction>,
     /// Accessible name of the icon under the pointer (test/inspection surface).
@@ -1482,6 +1495,7 @@ pub fn draw_frame(
 
     chrome::draw_new_item_prompt(f, layout, tree);
     effects.layout_action = title_fx.action;
+    effects.file_clicked = title_fx.file_clicked;
     effects.update_action = title_fx.update_action;
     if let Some(action) = update::draw_panel(f, layout, update_click) {
         effects.update_action = Some(action);
@@ -1489,6 +1503,77 @@ pub fn draw_frame(
     effects.hovered_icon = f.icon_tooltip.map(|tooltip| tooltip.label);
     chrome::draw_icon_tooltip(f);
     effects
+}
+
+/// Title-bar File button rect shared by the workbench and welcome title bars.
+pub fn file_button_rect(layout: &AppLayout) -> Rect {
+    chrome::file_button_rect(layout)
+}
+
+/// Outcome of one File-menu frame.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileMenuEffects {
+    pub action: Option<FileMenuAction>,
+    /// The click landed outside the menu: close it and swallow the click.
+    pub dismiss: bool,
+}
+
+/// Draw the open File menu (last, so nothing paints over it) and report the
+/// row the user clicked.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_file_menu(
+    canvas: &mut Canvas,
+    text: &mut TextSystem,
+    theme: &Theme,
+    scale: f64,
+    ui_scale: f64,
+    layout: &AppLayout,
+    pointer: Pointer,
+) -> FileMenuEffects {
+    let fx = chrome::draw_file_menu(canvas, text, theme, scale, ui_scale, layout, pointer);
+    FileMenuEffects {
+        action: fx.action,
+        dismiss: fx.dismiss,
+    }
+}
+
+/// Bottom-center notice strip for user-facing failures (spawn errors, refused
+/// folder switches). Drawn last so no scene chrome can cover it.
+pub fn draw_notice(
+    canvas: &mut Canvas,
+    text: &mut TextSystem,
+    theme: &Theme,
+    scale: f64,
+    ui_scale: f64,
+    layout: &AppLayout,
+    message: &str,
+) {
+    if message.is_empty() || !(scale > 0.0 && scale.is_finite()) {
+        return;
+    }
+    let font_size = (ui_size(10.0, ui_scale) * scale) as f32;
+    let m = text.mono_metrics(font_size, font_size * 1.35);
+    let advance = f64::from(m.advance) / scale;
+    let max_chars = ((layout.workbench.w - 48.0) / advance).floor().max(8.0) as usize;
+    let label: String = message.chars().take(max_chars).collect();
+    let w = label.chars().count() as f64 * advance + 24.0;
+    let h = 26.0;
+    let x = layout.workbench.x + (layout.workbench.w - w) / 2.0;
+    let y = layout.workbench.y + layout.workbench.h - h - 12.0;
+    canvas.fill_round_rect(x, y, w, h, 6.0, theme.border, scale);
+    canvas.fill_round_rect(x + 1.0, y + 1.0, w - 2.0, h - 2.0, 5.0, theme.bg_elevated, scale);
+    let baseline = (y + h / 2.0) * scale + f64::from(m.ascent - m.descent) / 2.0;
+    text.draw_line(
+        canvas,
+        &label,
+        ((x + 12.0) * scale) as f32,
+        baseline as f32,
+        TextStyle {
+            color: theme.fg,
+            font_size,
+            weight: Weight::NORMAL,
+        },
+    );
 }
 
 /// Placeholder text (or the open-failure message when the last attempt errored).

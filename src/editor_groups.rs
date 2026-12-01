@@ -123,6 +123,14 @@ impl EditorGroups {
         closed.tabs
     }
 
+    /// Drop every tab and return their paths for cache eviction, then reset to
+    /// one empty group. Used when the window is re-rooted to another folder.
+    pub fn clear(&mut self) -> Vec<PathBuf> {
+        let mut closed = std::mem::take(&mut self.groups);
+        *self = EditorGroups::new();
+        closed.drain(..).flat_map(|group| group.tabs).collect()
+    }
+
     #[cfg(test)]
     pub fn set_divider(&mut self, value: f64, min: f64, max: f64) {
         if value.is_finite() {

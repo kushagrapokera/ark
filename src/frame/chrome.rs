@@ -14,7 +14,10 @@ use crate::text::{TextStyle, TextSystem};
 use crate::tree::{FileTree, CHEVRON_ZONE, INDENT_PX, ROW_H, TRACK_W};
 use crate::ui::{Pointer, Rect};
 
-use super::{ActivityPanel, AppLayout, EditorGroup, EditorGroupLayout, Frame, LayoutAction, CARD_RADIUS};
+use super::{
+    ActivityPanel, AppLayout, EditorGroup, EditorGroupLayout, FileMenuAction, Frame, LayoutAction,
+    CARD_RADIUS,
+};
 
 #[cfg(test)]
 mod icon_tests;
@@ -153,6 +156,7 @@ fn card(f: &mut Frame, rect: Rect) {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct TitleBarActions {
+    pub file: Rect,
     pub explorer: Rect,
     pub terminal: Rect,
     pub update: Rect,
@@ -162,6 +166,7 @@ impl Default for TitleBarActions {
     fn default() -> Self {
         let empty = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
         Self {
+            file: empty,
             explorer: empty,
             terminal: empty,
             update: empty,
@@ -173,6 +178,24 @@ impl Default for TitleBarActions {
 pub(super) struct TitleBarEffects {
     pub action: Option<LayoutAction>,
     pub update_action: Option<crate::update_process::UpdateAction>,
+    /// The "File" menu button was clicked.
+    pub file_clicked: bool,
+}
+
+/// Title-bar "File" button. Hidden under the same 720 px responsive gate as
+/// the layout toggles.
+pub(crate) fn file_button_rect(layout: &AppLayout) -> Rect {
+    let bar = layout.title_bar;
+    if bar.w < 720.0 {
+        return Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
+    }
+    // Left of the logo's text area: the title bar reads "ark  File".
+    Rect {
+        x: 40.0,
+        y: 8.0,
+        w: 50.0,
+        h: 20.0,
+    }
 }
 
 pub(super) fn title_bar_actions(layout: &AppLayout) -> TitleBarActions {
@@ -182,6 +205,7 @@ pub(super) fn title_bar_actions(layout: &AppLayout) -> TitleBarActions {
     }
     let y = 8.0;
     TitleBarActions {
+        file: file_button_rect(layout),
         explorer: Rect { x: bar.w - 66.0, y, w: 20.0, h: 20.0 },
         terminal: Rect { x: bar.w - 42.0, y, w: 20.0, h: 20.0 },
         update: super::update::title_rect(layout),
@@ -196,6 +220,32 @@ pub(super) fn draw_title_bar(f: &mut Frame, layout: &AppLayout) -> TitleBarEffec
     icon(f, Icon::Code, 20.0, 18.0, 24.0, f.theme.accent);
 
     let actions = title_bar_actions(layout);
+    if actions.file.w > 0.0 {
+        let hovered = actions.file.contains(f.pointer.x, f.pointer.y);
+        if hovered {
+            f.canvas.fill_round_rect(
+                actions.file.x,
+                actions.file.y,
+                actions.file.w,
+                actions.file.h,
+                4.0,
+                f.theme.surface_hover,
+                f.scale,
+            );
+        }
+        text(
+            f,
+            "File",
+            actions.file.x + 12.0,
+            actions.file.y + (actions.file.h - 10.0) / 2.0,
+            10.0,
+            if hovered { f.theme.fg } else { f.theme.text_muted },
+            false,
+        );
+        if f.pointer.click && hovered {
+            effects.file_clicked = true;
+        }
+    }
     for (glyph, rect, active) in [
         (Icon::PanelLeft, actions.explorer, f.layout_visibility.explorer),
         (Icon::PanelBottom, actions.terminal, f.layout_visibility.terminal),
@@ -226,49 +276,52 @@ pub(super) fn draw_title_bar(f: &mut Frame, layout: &AppLayout) -> TitleBarEffec
     }
     if let Some(controller) = f.update {
         let rect = actions.update;
-        if rect.w > 0.0 {
-            let supported = controller.supported();
+        if rect.w > 0.0 && super::update::is_visible(controller) {
+            // Blue pill with a white "Update" label (hidden entirely when no
+            // update exists).
             let hovered = rect.contains(f.pointer.x, f.pointer.y);
-            if hovered && supported {
+            let radius = 5.0;
+            if hovered {
                 f.canvas.fill_round_rect(
-                    rect.x,
-                    rect.y,
-                    rect.w,
-                    rect.h,
-                    4.0,
-                    f.theme.surface_hover,
+                    rect.x - 1.0,
+                    rect.y - 1.0,
+                    rect.w + 2.0,
+                    rect.h + 2.0,
+                    radius + 1.0,
+                    f.theme.on_accent,
                     f.scale,
                 );
             }
-            let color = if !supported {
-                f.theme.text_dim
-            } else {
-                match controller.ui.state {
-                    ark::update::UpdateState::Available
-                    | ark::update::UpdateState::Staged
-                    | ark::update::UpdateState::Installed => f.theme.accent,
-                    ark::update::UpdateState::Failed => f.theme.git_deleted,
-                    _ => f.theme.text_muted,
-                }
-            };
-            icon(f, Icon::Update, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0, 14.0, color);
-            if supported
-                && matches!(
-                    controller.ui.state,
-                    ark::update::UpdateState::Available
-                        | ark::update::UpdateState::Staged
-                        | ark::update::UpdateState::Installed
-                )
-            {
-                f.canvas.fill_round_rect(
-                    rect.x + rect.w - 4.0,
-                    rect.y,
-                    4.0,
-                    4.0,
-                    2.0,
-                    f.theme.accent,
-                    f.scale,
-                );
+            f.canvas.fill_round_rect(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                radius,
+                f.theme.accent,
+                f.scale,
+            );
+            let label_size = super::ui_size(10.0, f.ui_scale);
+            let font_size = (label_size * f.scale) as f32;
+            let metrics = f.text.mono_metrics(font_size, font_size * 1.35);
+            let label = "Update";
+            let advance = f64::from(metrics.advance) / f.scale;
+            let label_x = rect.x + (rect.w - label.chars().count() as f64 * advance) / 2.0;
+            let baseline = (rect.y + rect.h / 2.0) * f.scale
+                + f64::from(metrics.ascent - metrics.descent) / 2.0;
+            f.text.draw_line(
+                f.canvas,
+                label,
+                (label_x * f.scale) as f32,
+                baseline as f32,
+                TextStyle {
+                    color: f.theme.on_accent,
+                    font_size,
+                    weight: cosmic_text::Weight::BOLD,
+                },
+            );
+            if f.pointer.click && hovered {
+                effects.update_action = controller.title_action();
             }
         }
     }
@@ -1400,4 +1453,127 @@ fn editor_action_count(width: f64) -> usize {
     } else {
         0
     }
+}
+
+/// One File-menu row: label, optional shortcut hint, action, separator before.
+pub(crate) const FILE_MENU_ITEMS: [(&str, &str, FileMenuAction, bool); 5] = [
+    ("New File", "", FileMenuAction::NewFile, false),
+    ("New Folder", "", FileMenuAction::NewFolder, false),
+    ("New Ark Window", "Ctrl+Shift+N", FileMenuAction::NewWindow, true),
+    ("Open File...", "", FileMenuAction::OpenFile, true),
+    ("Open Folder...", "", FileMenuAction::OpenFolder, false),
+];
+
+#[derive(Default)]
+pub(crate) struct FileMenuEffects {
+    pub action: Option<FileMenuAction>,
+    /// The click landed outside the menu: close it (and swallow the click).
+    pub dismiss: bool,
+}
+
+/// Panel and row geometry for the File menu, anchored under the title-bar
+/// button. `None` when the button is hidden by the responsive gate.
+pub(crate) fn file_menu_layout(layout: &AppLayout) -> Option<(Rect, Vec<Rect>)> {
+    let button = file_button_rect(layout);
+    if button.w <= 0.0 {
+        return None;
+    }
+    let window_w = layout.title_bar.w;
+    let width = 240.0_f64.min((window_w - 16.0).max(140.0));
+    let row_h = 28.0;
+    let height = row_h * FILE_MENU_ITEMS.len() as f64 + 8.0;
+    let x = (button.x + button.w - width).clamp(4.0, (window_w - width - 4.0).max(4.0));
+    let y = layout.title_bar.h + 2.0;
+    let panel = Rect { x, y, w: width, h: height };
+    let rows = FILE_MENU_ITEMS
+        .iter()
+        .enumerate()
+        .map(|(index, _)| Rect {
+            x: x + 4.0,
+            y: y + 4.0 + index as f64 * row_h,
+            w: width - 8.0,
+            h: row_h,
+        })
+        .collect();
+    Some((panel, rows))
+}
+
+/// Draw the File menu last so no scene chrome or terminal glyph paints over
+/// it. Returns the chosen action, or `dismiss` for an outside click.
+pub(crate) fn draw_file_menu(
+    canvas: &mut Canvas,
+    text_sys: &mut TextSystem,
+    theme: &Theme,
+    scale: f64,
+    ui_scale: f64,
+    layout: &AppLayout,
+    pointer: Pointer,
+) -> FileMenuEffects {
+    let mut effects = FileMenuEffects::default();
+    let Some((panel, rows)) = file_menu_layout(layout) else {
+        return effects;
+    };
+    if !(scale > 0.0 && scale.is_finite()) {
+        return effects;
+    }
+    // Card: border + elevated surface (same look as the terminal menu).
+    canvas.fill_round_rect(panel.x, panel.y, panel.w, panel.h, CARD_RADIUS, theme.border, scale);
+    canvas.fill_round_rect(
+        panel.x + 1.0,
+        panel.y + 1.0,
+        panel.w - 2.0,
+        panel.h - 2.0,
+        (CARD_RADIUS - 1.0).max(0.0),
+        theme.surface,
+        scale,
+    );
+    let font_size = (super::ui_size(10.0, ui_scale) * scale) as f32;
+    let m = text_sys.mono_metrics(font_size, font_size * 1.35);
+    let baseline_off = f64::from(m.ascent - m.descent) / 2.0;
+    for ((label, shortcut, action, separator_before), row) in
+        FILE_MENU_ITEMS.iter().zip(rows.iter().copied())
+    {
+        if *separator_before {
+            canvas.fill_rect(row.x, row.y, row.w, 1.0, theme.border_subtle, scale);
+        }
+        let hovered = row.contains(pointer.x, pointer.y);
+        if hovered {
+            canvas.fill_rect(row.x, row.y, row.w, row.h, theme.surface_hover, scale);
+        }
+        let baseline = (row.y + row.h / 2.0) * scale + baseline_off;
+        text_sys.draw_line(
+            canvas,
+            label,
+            ((row.x + 10.0) * scale) as f32,
+            baseline as f32,
+            TextStyle {
+                color: theme.fg,
+                font_size,
+                weight: cosmic_text::Weight::NORMAL,
+            },
+        );
+        if !shortcut.is_empty() {
+            let small = (super::ui_size(9.0, ui_scale) * scale) as f32;
+            let sm = text_sys.mono_metrics(small, small * 1.35);
+            let w = shortcut.chars().count() as f64 * f64::from(sm.advance) / scale;
+            text_sys.draw_line(
+                canvas,
+                shortcut,
+                ((row.x + row.w - w - 10.0) * scale) as f32,
+                ((row.y + row.h / 2.0) * scale + f64::from(sm.ascent - sm.descent) / 2.0) as f32,
+                TextStyle {
+                    color: theme.text_muted,
+                    font_size: small,
+                    weight: cosmic_text::Weight::NORMAL,
+                },
+            );
+        }
+        if pointer.click && hovered {
+            effects.action = Some(*action);
+        }
+    }
+    if pointer.click && effects.action.is_none() && !panel.contains(pointer.x, pointer.y) {
+        effects.dismiss = true;
+    }
+    effects
 }

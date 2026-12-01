@@ -823,6 +823,30 @@ The curl bootstrap still trusts the installer host/TLS. Publish immutable versio
 - Rollback command.
 - Clean-system validation.
 
+## Next tagged release (pending)
+
+- `Ctrl+Shift+N` and File → New Ark Window open a separate welcome window with
+  exactly four working actions: New File, New Folder, Open File, Open Folder.
+  No Recent or Walkthroughs.
+- Title-bar File menu: New File, New Folder, New Ark Window, Open File, Open
+  Folder.
+- Open File/Open Folder and the welcome screen's New File/New Folder parent
+  choice now use the desktop's native file chooser through `zenity`, `yad`, or
+  `kdialog` (in that order, detected on PATH, no new Rust dependency). Running
+  a dialog is a short-lived subprocess; cancel leaves ark unchanged, a picked
+  path flows through the existing open/re-root logic, and tool/spawn errors
+  show the bottom notice before falling back to the in-app picker.
+- Verified on 2026-12-01: `cargo test` 510 passed / 0 failed / 5 ignored,
+  `cargo clippy --all-targets -- -D warnings` clean, `cargo build --release` OK.
+  The yad dialog was screenshotted and matches the requested chooser; real
+  click-through was not possible in this session, so selection, cancel and
+  error paths are covered by unit tests.
+- Not yet published; changes are in the working tree, not committed or tagged.
+- Title-bar polish: the File button now sits at the left edge next to the ark
+  logo, and the old circular update icon is replaced by a blue "Update" pill
+  that only appears while an update exists (available, downloading, staged or
+  installed). No update means no button.
+
 ---
 
 # Release-day checklist

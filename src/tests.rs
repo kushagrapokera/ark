@@ -1609,3 +1609,442 @@ fn app_diff_refresh_runs_in_the_project_root() {
         "the edited line's gutter mark must survive the integration"
     );
 }
+
+// ---- New welcome window + File menu (W1–W4, F1–F5, P1–P3) ----
+
+#[test]
+fn cli_welcome_flag_is_exclusive_with_a_path() {
+    use clap::Parser as _;
+    let welcome = Cli::try_parse_from(["ark", "--welcome"]).expect("welcome parses");
+    assert!(welcome.welcome);
+    assert!(welcome.path.is_none());
+    let workbench = Cli::try_parse_from(["ark", "."]).expect("path parses");
+    assert!(!workbench.welcome);
+    assert_eq!(workbench.path.as_deref(), Some(std::path::Path::new(".")));
+    assert!(
+        Cli::try_parse_from(["ark", "--welcome", "."]).is_err(),
+        "a path with --welcome is a loud error, not a silent ignore"
+    );
+}
+
+#[test]
+fn welcome_app_starts_without_a_tree_or_watcher() {
+    let app = App::new_welcome(false, None);
+    assert_eq!(app.mode, AppMode::Welcome);
+    assert!(app.watcher.is_none());
+    assert!(app.git.is_none());
+    assert_eq!(app.tree.visible_count(), 0);
+    assert!(app.tree.last_error.is_none());
+    assert_eq!(app.window_title(), "ark");
+}
+
+#[test]
+fn empty_tree_does_not_touch_the_disk() {
+    let tree = FileTree::empty();
+    assert_eq!(tree.visible_count(), 0);
+    assert!(tree.visible_rows().is_empty());
+    assert!(tree.last_error.is_none());
+}
+
+#[test]
+fn open_root_transitions_welcome_to_workbench() {
+    let d = temp_dir("open-root-welcome");
+    fs::write(d.path().join("hello.txt"), "hi\n").expect("write");
+    let mut app = App::new_welcome(false, None);
+    assert!(app.open_root(d.path().to_path_buf()));
+    assert_eq!(app.mode, AppMode::Workbench);
+    assert_eq!(app.root, d.path().canonicalize().expect("canonical"));
+    assert_eq!(app.tree.visible_count(), 1);
+    assert!(app.window_title().starts_with("ark — "));
+}
+
+#[test]
+fn open_root_flushes_pending_config_edits_first() {
+    use winit::keyboard::{Key, ModifiersState};
+    let d = temp_dir("open-root-flush");
+    let cfg = d.path().join("app.yaml");
+    fs::write(&cfg, "a: 1\n").expect("write config");
+    let mut app = App::new(d.path().to_path_buf(), false, None, None);
+    app.open_config(cfg.clone());
+    let editor = app.config_edits.as_mut().expect("config editor open");
+    assert!(editor.handle_key(&Key::Character("x".into()), Some("x"), &ModifiersState::empty()));
+    let dest = temp_dir("open-root-flush-dest");
+
+    assert!(app.open_root(dest.path().to_path_buf()));
+    let saved = fs::read_to_string(&cfg).expect("config saved");
+    assert!(saved.contains('x'), "pending edit was written before re-rooting: {saved:?}");
+    assert!(app.config_edits.is_none(), "config editor closed on re-root");
+    assert!(app.buffers.is_empty(), "viewer buffers evicted on re-root");
+    assert_eq!(app.root, dest.path().canonicalize().expect("canonical"));
+}
+
+#[test]
+fn open_root_refuses_when_the_config_conflicts() {
+    use winit::keyboard::{Key, ModifiersState};
+    let d = temp_dir("open-root-conflict");
+    let cfg = d.path().join("app.yaml");
+    fs::write(&cfg, "a: 1\n").expect("write config");
+    let mut app = App::new(d.path().to_path_buf(), false, None, None);
+    app.open_config(cfg.clone());
+    let editor = app.config_edits.as_mut().expect("config editor open");
+    assert!(editor.handle_key(&Key::Character("x".into()), Some("x"), &ModifiersState::empty()));
+    // Someone else rewrites the file (different length) while ark is dirty.
+    thread::sleep(Duration::from_millis(20));
+    fs::write(&cfg, "b: 22222\n").expect("external write");
+    thread::sleep(Duration::from_millis(20));
+
+    let dest = temp_dir("open-root-conflict-dest");
+    assert!(!app.open_root(dest.path().to_path_buf()), "switch refused");
+    assert_eq!(app.root, d.path().canonicalize().expect("root unchanged"));
+    assert!(app.notice.is_some(), "the refusal is surfaced, never silent");
+}
+
+#[test]
+fn new_window_argv_is_the_current_exe_with_welcome() {
+    let (exe, args) = App::new_window_argv().expect("argv");
+    assert!(exe.is_absolute(), "spawns the real binary: {}", exe.display());
+    assert_eq!(args, vec!["--welcome".to_owned()]);
+}
+
+#[test]
+fn new_window_shortcut_needs_ctrl_shift_n() {
+    use winit::keyboard::{Key, ModifiersState};
+    let key = Key::Character("N".into());
+    assert!(is_new_window_shortcut(&key, &(ModifiersState::CONTROL | ModifiersState::SHIFT)));
+    assert!(is_new_window_shortcut(&Key::Character("n".into()), &(ModifiersState::CONTROL | ModifiersState::SHIFT)));
+    assert!(!is_new_window_shortcut(&key, &ModifiersState::CONTROL));
+    assert!(!is_new_window_shortcut(&key, &ModifiersState::SHIFT));
+    assert!(!is_new_window_shortcut(&Key::Character("t".into()), &(ModifiersState::CONTROL | ModifiersState::SHIFT)));
+}
+
+#[test]
+fn picker_confirm_opens_files_and_refuses_missing_paths() {
+    let d = temp_dir("picker-app-confirm");
+    fs::write(d.path().join("open.txt"), "one\n").expect("write");
+    let mut app = App::new(d.path().to_path_buf(), false, None, None);
+    app.apply_picker_confirm(PickerMode::OpenFile, d.path().join("open.txt"));
+    assert!(app.active_path().is_some_and(|p| p.ends_with("open.txt")));
+
+    let missing = d.path().join("does-not-exist.txt");
+    app.apply_picker_confirm(PickerMode::OpenFile, missing);
+    assert!(app.notice.is_some(), "failed open surfaces a notice");
+}
+
+#[test]
+fn choosing_a_folder_for_a_new_file_reroots_and_prompts() {
+    let d = temp_dir("welcome-new-file");
+    fs::write(d.path().join("existing.txt"), "x\n").expect("write");
+    let mut app = App::new_welcome(false, None);
+    app.pending_new_item = Some(NewItemKind::File);
+    app.apply_picker_confirm(PickerMode::ChooseFolder, d.path().to_path_buf());
+    assert_eq!(app.mode, AppMode::Workbench);
+    let prompt = app.new_item.as_ref().expect("inline name prompt opened");
+    assert_eq!(prompt.kind, NewItemKind::File);
+    assert_eq!(prompt.parent, app.root);
+    assert_eq!(app.root, d.path().canonicalize().expect("canonical"));
+}
+
+#[test]
+fn file_menu_new_file_opens_the_inline_prompt() {
+    let d = temp_dir("file-menu-new-file");
+    let mut app = App::new(d.path().to_path_buf(), false, None, None);
+    app.apply_file_menu_action(FileMenuAction::NewFile);
+    let prompt = app.new_item.as_ref().expect("inline prompt");
+    assert_eq!(prompt.kind, NewItemKind::File);
+    assert_eq!(prompt.parent, app.root);
+
+    app.apply_file_menu_action(FileMenuAction::NewFolder);
+    let prompt = app.new_item.as_ref().expect("inline prompt");
+    assert_eq!(prompt.kind, NewItemKind::Folder);
+}
+
+#[test]
+fn welcome_actions_open_the_expected_picker() {
+    let mut app = App::new_welcome(false, None);
+    app.apply_welcome_action(frame::welcome::WelcomeAction::OpenFile);
+    assert_eq!(app.picker.as_ref().map(|picker| picker.mode), Some(PickerMode::OpenFile));
+    app.picker = None;
+    app.apply_welcome_action(frame::welcome::WelcomeAction::OpenFolder);
+    assert_eq!(app.picker.as_ref().map(|picker| picker.mode), Some(PickerMode::OpenFolder));
+    app.picker = None;
+    app.apply_welcome_action(frame::welcome::WelcomeAction::NewFolder);
+    assert_eq!(app.pending_new_item, Some(NewItemKind::Folder));
+    assert_eq!(app.picker.as_ref().map(|picker| picker.mode), Some(PickerMode::ChooseFolder));
+}
+
+#[test]
+fn out_of_root_files_reroot_the_window_before_opening() {
+    let a = temp_dir("reroot-a");
+    let b = temp_dir("reroot-b");
+    let target = b.path().join("elsewhere.txt");
+    fs::write(&target, "other\n").expect("write");
+    let mut app = App::new(a.path().to_path_buf(), false, None, None);
+    app.open_path(target.clone());
+    assert_eq!(app.root, b.path().canonicalize().expect("canonical"));
+    assert!(app.mode == AppMode::Workbench);
+    assert_eq!(app.active_path(), Some(target.canonicalize().expect("canonical")));
+}
+
+#[test]
+fn whitelisted_files_open_in_the_config_editor() {
+    let d = temp_dir("config-open-path");
+    let env = d.path().join(".env");
+    fs::write(&env, "A=1\n").expect("write");
+    let mut app = App::new(d.path().to_path_buf(), false, None, None);
+    app.open_path(env.clone());
+    assert!(app.config_edits.is_some(), "whitelisted .env opens the enforced editor");
+    assert_eq!(app.pane, PaneMode::Config);
+}
+
+// ---- keyboard precedence (W1/D7) ----
+
+fn press(app: &mut App, key: winit::keyboard::Key, text: Option<&str>, mods: winit::keyboard::ModifiersState) {
+    app.handle_key_input(&key, text, mods);
+}
+
+#[test]
+fn ctrl_shift_n_fires_with_a_focused_terminal_and_leaks_nothing() {
+    use winit::keyboard::{Key, ModifiersState};
+    let d = temp_dir("shortcut-terminal");
+    let mut app = App::new(d.path().to_path_buf(), false, None, None);
+    let size = term::GridSize::new(30, 6);
+    let spawned = term::Terminal::spawn_program_with(
+        d.path(),
+        Path::new("/bin/sh"),
+        "test-sh",
+        size,
+        || {},
+    );
+    let Ok(term) = spawned else {
+        eprintln!("PTY unavailable in this environment; skipping terminal precedence test");
+        return;
+    };
+    app.terms.attach_for_test(term);
+    app.term_focused = true;
+    app.activity = frame::ActivityPanel::Terminal;
+
+    let ctrl_shift = ModifiersState::CONTROL | ModifiersState::SHIFT;
+    press(&mut app, Key::Character("N".into()), Some("N"), ctrl_shift);
+
+    assert_eq!(app.new_window_requests, 1, "Ctrl+Shift+N opens a new window");
+    assert_eq!(
+        app.terms.active().map(|term| term.key_inputs),
+        Some(0),
+        "the shortcut must never leak bytes into the shell"
+    );
+
+    // Control: a plain key with the terminal focused does reach the shell.
+    press(&mut app, Key::Character("x".into()), Some("x"), ModifiersState::empty());
+    assert_eq!(
+        app.terms.active().map(|term| term.key_inputs),
+        Some(1),
+        "ordinary keys still route to the focused terminal"
+    );
+}
+
+#[test]
+fn typing_n_in_the_new_item_prompt_inserts_instead_of_spawning() {
+    use winit::keyboard::{Key, ModifiersState};
+    let d = temp_dir("shortcut-prompt");
+    let mut app = App::new(d.path().to_path_buf(), false, None, None);
+    app.request_new_item(NewItemKind::File);
+
+    press(&mut app, Key::Character("N".into()), Some("N"), ModifiersState::empty());
+    press(&mut app, Key::Character("n".into()), Some("n"), ModifiersState::empty());
+
+    let prompt = app.new_item.as_ref().expect("prompt still open");
+    assert_eq!(prompt.input.text, "Nn", "typing N inserts into the prompt");
+    assert_eq!(app.new_window_requests, 0, "no window while naming a file");
+
+    // Even a stray Ctrl+Shift+N press keeps the prompt's text: the prompt's
+    // own key handling owns input while it is open (same rule as Ctrl+T).
+    press(
+        &mut app,
+        Key::Character("N".into()),
+        Some("N"),
+        ModifiersState::CONTROL | ModifiersState::SHIFT,
+    );
+    assert_eq!(app.new_window_requests, 0);
+    assert_eq!(
+        app.new_item.as_ref().map(|prompt| prompt.input.text.as_str()),
+        Some("NnN"),
+        "the prompt keeps consuming the key instead of spawning a window"
+    );
+}
+
+#[test]
+fn ctrl_shift_n_also_fires_from_the_commit_and_config_surfaces() {
+    use winit::keyboard::{Key, ModifiersState};
+    let d = temp_dir("shortcut-surfaces");
+    let cfg = d.path().join(".env");
+    fs::write(&cfg, "A=1\n").expect("write config");
+    let mut app = App::new(d.path().to_path_buf(), false, None, None);
+    let ctrl_shift = ModifiersState::CONTROL | ModifiersState::SHIFT;
+
+    // Commit message field focused.
+    app.commit.message.focused = true;
+    press(&mut app, Key::Character("N".into()), Some("N"), ctrl_shift);
+    assert_eq!(app.new_window_requests, 1);
+    app.commit.message.focused = false;
+
+    // Config editor pane active.
+    app.open_config(cfg);
+    assert_eq!(app.pane, PaneMode::Config);
+    press(&mut app, Key::Character("N".into()), Some("N"), ctrl_shift);
+    assert_eq!(app.new_window_requests, 2);
+}
+
+#[test]
+fn open_root_recreates_watcher_clears_tabs_and_requests_git() {
+    use winit::event_loop::EventLoop;
+    use winit::platform::wayland::EventLoopBuilderExtWayland;
+    // The watcher needs a real EventLoopProxy. Building one off the main
+    // thread is only allowed with `any_thread` (both unix backends share the
+    // flag); without a display the test skips loudly instead of failing.
+    let mut builder = EventLoop::<Wake>::with_user_event();
+    builder.with_any_thread(true);
+    let Ok(event_loop) = builder.build() else {
+        eprintln!("event loop unavailable; skipping watcher-regeneration test");
+        return;
+    };
+    let proxy = event_loop.create_proxy();
+    let first = temp_dir("reroot-proxy-a");
+    let opened = first.path().join("open.txt");
+    fs::write(&opened, "one\n").expect("write");
+    let mut app = App::new(first.path().to_path_buf(), false, None, Some(proxy));
+    app.open_viewer(opened.clone(), 0);
+    app.editor_groups.active = 0;
+    assert!(app.editor_groups.active_path().is_some(), "a tab is open before re-root");
+
+    let second = temp_dir("reroot-proxy-b");
+    fs::write(second.path().join("new.txt"), "two\n").expect("write");
+    assert!(app.open_root(second.path().to_path_buf()));
+
+    assert!(app.watcher.is_some(), "a watcher is watching the new root");
+    assert!(app.editor_groups.groups[0].tabs.is_empty(), "tabs cleared");
+    assert!(!app.editor_groups.is_split(), "split collapsed");
+    assert!(app.active_path().is_none());
+    assert!(app.buffers.is_empty(), "viewer buffers evicted");
+    assert!(
+        app.git_inflight,
+        "git status was re-requested for the new root (result lands via the proxy)"
+    );
+    assert!(app.notice.is_none());
+}
+
+#[test]
+fn openfolder_picker_confirm_reroots_the_window() {
+    let d = temp_dir("picker-openfolder");
+    fs::write(d.path().join("one.txt"), "1\n").expect("write");
+    let mut app = App::new_welcome(false, None);
+    app.apply_picker_confirm(PickerMode::OpenFolder, d.path().to_path_buf());
+    assert_eq!(app.mode, AppMode::Workbench);
+    assert_eq!(app.root, d.path().canonicalize().expect("canonical"));
+    assert_eq!(app.tree.visible_count(), 1, "tree lists the new root");
+    assert!(app.window_title().starts_with("ark — "));
+}
+
+#[test]
+fn file_button_toggles_the_menu_open_and_closed() {
+    let d = temp_dir("file-menu-toggle");
+    let mut app = App::new(d.path().to_path_buf(), false, None, None);
+    assert!(!app.file_menu_open, "menu starts closed");
+    app.toggle_file_menu();
+    assert!(app.file_menu_open, "clicking File opens it");
+    app.toggle_file_menu();
+    assert!(!app.file_menu_open, "clicking File again closes it");
+}
+
+// ---- native file/folder dialog (zenity → yad → kdialog, in-app fallback) ----
+
+#[test]
+fn native_file_selection_opens_the_file_without_the_in_app_picker() {
+    let d = temp_dir("native-open-file");
+    let file = d.path().join("chosen.txt");
+    fs::write(&file, "one\n").expect("write");
+    let mut app = App::new(d.path().to_path_buf(), false, None, None);
+    app.native_attempt_override = Some(NativeAttempt::Selected(file.clone()));
+
+    app.open_picker(PickerMode::OpenFile);
+
+    assert!(app.picker.is_none(), "native selection skips the in-app picker");
+    assert_eq!(app.active_path(), Some(file.canonicalize().expect("canonical")));
+    assert!(app.notice.is_none());
+}
+
+#[test]
+fn native_cancel_changes_nothing_and_opens_no_picker() {
+    let d = temp_dir("native-cancel");
+    let mut app = App::new(d.path().to_path_buf(), false, None, None);
+    app.native_attempt_override = Some(NativeAttempt::Cancelled);
+
+    app.open_picker(PickerMode::OpenFile);
+
+    assert!(app.picker.is_none(), "cancel returns to ark, no fallback");
+    assert!(app.active_path().is_none());
+    assert!(app.tree.selected().is_none());
+    assert!(app.notice.is_none());
+}
+
+#[test]
+fn native_failure_shows_a_notice_then_falls_back_to_the_in_app_picker() {
+    let d = temp_dir("native-failure");
+    let mut app = App::new(d.path().to_path_buf(), false, None, None);
+    app.native_attempt_override = Some(NativeAttempt::Failed("cannot open display".into()));
+
+    app.open_picker(PickerMode::OpenFolder);
+
+    assert_eq!(
+        app.picker.as_ref().map(|picker| picker.mode),
+        Some(PickerMode::OpenFolder),
+        "the in-app picker takes over"
+    );
+    let notice = app.notice.as_deref().unwrap_or("");
+    assert!(notice.contains("native dialog failed"), "got {notice:?}");
+    assert!(notice.contains("cannot open display"));
+}
+
+#[test]
+fn missing_native_tool_uses_the_in_app_picker() {
+    let d = temp_dir("native-none");
+    let mut app = App::new(d.path().to_path_buf(), false, None, None);
+    app.native_attempt_override = Some(NativeAttempt::Unavailable);
+
+    app.open_picker(PickerMode::OpenFile);
+
+    assert_eq!(
+        app.picker.as_ref().map(|picker| picker.mode),
+        Some(PickerMode::OpenFile)
+    );
+    assert!(app.notice.is_none());
+}
+
+#[test]
+fn native_folder_selection_reroots_from_the_welcome_window() {
+    let d = temp_dir("native-open-folder");
+    fs::write(d.path().join("x.txt"), "x\n").expect("write");
+    let mut app = App::new_welcome(false, None);
+    app.native_attempt_override = Some(NativeAttempt::Selected(d.path().to_path_buf()));
+
+    app.open_picker(PickerMode::OpenFolder);
+
+    assert!(app.picker.is_none());
+    assert_eq!(app.mode, AppMode::Workbench);
+    assert_eq!(app.root, d.path().canonicalize().expect("canonical"));
+}
+
+#[test]
+fn native_parent_choice_for_a_new_file_still_opens_the_name_prompt() {
+    let d = temp_dir("native-new-file-parent");
+    fs::write(d.path().join("x.txt"), "x\n").expect("write");
+    let mut app = App::new_welcome(false, None);
+    app.pending_new_item = Some(NewItemKind::File);
+    app.native_attempt_override = Some(NativeAttempt::Selected(d.path().to_path_buf()));
+
+    app.open_picker(PickerMode::ChooseFolder);
+
+    assert!(app.picker.is_none());
+    let prompt = app.new_item.as_ref().expect("inline name prompt");
+    assert_eq!(prompt.kind, NewItemKind::File);
+    assert_eq!(prompt.parent, app.root);
+}
